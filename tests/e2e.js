@@ -474,15 +474,17 @@ async function retouchLookChecks(ctx, base) {
   const source = cat + '/01_ИСХОДНИКИ/' + name, root = cat + '/03_РЕТУШЬ', destination = root + '/' + name;
   const looks = Array.from({ length: 16 }, (_, i) => String(i + 1)).concat('40');
   const articles = looks.flatMap((look, i) => (i < 9 ? [0, 1] : [0]).map(n => ({
-    root: look + '/' + String(760000 + i * 2 + n) + '_модель', file: n === 0 ? 'вариант/кадр.jpg' : 'кадр.jpg'
+    root: look + '/' + String(760000 + i * 2 + n) + '_модель',
+    file: look === '40' ? 'вариант/кадр.PNG' : n === 0 ? 'вариант/кадр.jpg' : 'кадр.jpg'
   })));
   function addFile(path) {
     const parts = path.split('/');
     for (let i = 2; i < parts.length; i++) DIRS.add(parts.slice(0, i).join('/'));
-    FILES.set(path, Buffer.from(path));
+    FILES.set(path, /\.png$/i.test(path) ? png(60, 40) : Buffer.from(path));
   }
   for (const article of articles) addFile(source + '/' + article.root + '/' + article.file);
-  const shared = source + '/1/кадр_лука.jpg';
+  const shared = source + '/1/кадр_лука.png';
+  const pngArticle = articles.at(-1), pngPath = source + '/' + pngArticle.root + '/' + pngArticle.file;
   addFile(shared);
   DIRS.add(root);
   await page.goto(base + '#access_token=TESTTOKEN&token_type=bearer');
@@ -498,6 +500,14 @@ async function retouchLookChecks(ctx, base) {
     await cpOpenShootNow(source, name);
   }, { cat, source, root, name });
   await page.waitForFunction(() => App.cards.length === 26 && App.cards.every(c => c.cpArticleDir && cpCardPids(c).length));
+  await page.waitForFunction(({ shared, pngPath, article }) => {
+    const loose = App.photos.find(p => p.disk === shared), product = App.photos.find(p => p.disk === pngPath);
+    const card = App.cards.find(c => c.cpArticleDir === article);
+    return [loose, product].every(photo => photo && document.querySelector('#cbTrayGrid [data-pid="' + photo.id + '"] img')?.naturalWidth > 0)
+      && card && cpCardPids(card).includes(product.id)
+      && document.querySelector('#cbCards .cb-card[data-cid="' + card.id + '"] .cb-slot img')?.naturalWidth > 0;
+  }, { shared, pngPath, article: pngArticle.root });
+  check('Исходники: PNG из образа виден в галерее, PNG из папки артикула виден и в галерее, и в карточке', true);
   await page.evaluate(shared => {
     const photo = App.photos.find(p => p.disk === shared);
     for (const card of App.cards.filter(c => c.cpArticleDir.startsWith('1/'))) card.pids.push(photo.id);
@@ -511,8 +521,8 @@ async function retouchLookChecks(ctx, base) {
     direct.length === looks.length && looks.every(look => direct.includes(destination + '/' + look))
     && articles.every(a => FILES.get(destination + '/' + a.root + '/' + a.file)?.equals(FILES.get(source + '/' + a.root + '/' + a.file))));
   check('Ретушь: общий кадр образа копируется в каждую отмеченную карточку, исходный кадр остаётся в образе',
-    articles.slice(0, 2).every(a => FILES.get(destination + '/' + a.root + '/кадр_лука.jpg')?.equals(FILES.get(shared)))
-    && !FILES.has(destination + '/1/кадр_лука.jpg') && FILES.has(shared));
+    articles.slice(0, 2).every(a => FILES.get(destination + '/' + a.root + '/кадр_лука.png')?.equals(FILES.get(shared)))
+    && !FILES.has(destination + '/1/кадр_лука.png') && FILES.has(shared));
 
   await page.evaluate(shared => {
     const photo = App.photos.find(p => p.disk === shared);

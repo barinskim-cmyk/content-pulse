@@ -276,7 +276,7 @@ function cpDecorateArticles() {
     if (del && cpCardDeleteBlocked(c)) del.style.display = 'none';
   });
   /* Маша, 08.11: «пишет отобрано 19, а карточек 20 — почему?» — карточка товара, заведённая
-     по папке артикула, в которой нет кадров (пустая, только видео или не JPG), остаётся пустой.
+     по папке артикула, в которой нет JPEG или PNG, остаётся пустой.
      Помечаем её, чтобы было видно, какая и почему. */
   Array.prototype.forEach.call(document.querySelectorAll('#cbCards .cb-card'), function (el) {
     var card = cbCardById(el.getAttribute('data-cid'));
@@ -285,7 +285,7 @@ function cpDecorateArticles() {
     var chip = document.createElement('span');
     chip.className = 'cp-art cp-art-warn cp-empty-art';
     chip.textContent = 'нет кадров';
-    chip.title = 'Карточка заведена по папке ' + (card.cpArticleDir || card.title) + ', но кадров JPG в ней нет: папка пустая, в ней только видео или другой формат';
+    chip.title = 'В папке ' + (card.cpArticleDir || card.title) + ' нет кадров JPEG или PNG';
     head.appendChild(chip);
   });
   var type = cpShootType(CP.shoot.name);

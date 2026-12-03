@@ -23,7 +23,7 @@
 var CPDisk = (function () {
   var API = 'https://cloud-api.yandex.net/v1/disk';
   var RETRY = { 423: 1, 429: 1, 500: 1, 502: 1, 503: 1, 504: 1 };
-  var PHOTO_RE = /\.(jpe?g)$/i;
+  var PHOTO_RE = /\.(jpe?g|png)$/i;
   var STATE_FILE = '_contentpulse.json';
   var RETOUCH_DIR = 'Ретушь';
   var MAX_RETRIES = 5;
@@ -259,7 +259,7 @@ var CPDisk = (function () {
   }
 
   /**
-   * Все JPEG съёмки рекурсивно; служебные «_*» и «Ретушь» пропускаем.
+   * Все JPEG и PNG съёмки рекурсивно; служебные «_*» и «Ретушь» пропускаем.
    * Папки обходим в несколько потоков (по умолчанию 4) — на съёмках с
    * десятками папок последовательный обход шёл минутами.
    * previewSize === false — без ссылок на превью (их отдаёт прослойка).
