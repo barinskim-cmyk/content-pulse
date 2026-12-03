@@ -62,6 +62,7 @@ const MPU = new Map();
 const MPU_PARTS = [];
 const WHOLE = [];   /* ключ в бакете -> путь архива */   /* путь .zip на Диске -> имена внутри архива */
 const PREVIEW_CALLS = { single: 0, batch: 0, big: 0 };
+const CLIENT_REPORTS = [];
 const NO_PREVIEW = new Set();   /* кадры, у которых Яндекс «забыл» сделать превью */
 const OWN_GETS = []; let OWN_NOCORS = false;   /* сам файл из Облака для своего превью; OWN_NOCORS — Облако не отдаёт его странице */
 /* режим «превью заблокировано»: файлы — настоящие картинки, их будут уменьшать в браузере */
@@ -164,6 +165,7 @@ async function route(r) {
   if (u.host === 'functions.yandexcloud.net') {
     if (m === 'OPTIONS') return r.fulfill({ status: 204, headers: { ...CORS, 'access-control-allow-headers': 'X-Disk-Token, Content-Type', 'access-control-allow-methods': 'GET, POST, OPTIONS' }, body: '' });
     if (req.headers()['x-disk-token'] !== 'TESTTOKEN') return json(401, { error: 'no token' });
+    if (q.a === 'client-report' && m === 'POST') { CLIENT_REPORTS.push(req.postDataJSON()); return json(200, { ok: true }); }
     if (q.a === 'previews' && m === 'POST') {
       PREVIEW_CALLS.batch++;
       const b = JSON.parse(req.postData() || '{}');
@@ -404,6 +406,38 @@ async function route(r) {
 
 let FAIL_COPY = null;   /* копирование этих путей «падает» — проверка очереди переносов */
 let FAIL_MOVE = null;   /* перенос этих путей «падает» */
+
+async function diagnosticsChecks(ctx, base) {
+  const page = await ctx.newPage();
+  const empty = 'disk:/Пустая витрина для диагностики';
+  DIRS.add(empty);
+  await page.addInitScript(() => {
+    localStorage.setItem('cp_archive', 'disk:/Архив');
+    localStorage.removeItem('cp_catalog');
+  });
+  await page.goto(base + '#access_token=TESTTOKEN&token_type=bearer');
+  await page.waitForSelector('.cp-shoot');
+  const reportResponse = page.waitForResponse(response => response.url().includes('a=client-report') && response.status() === 200);
+  await page.evaluate(async ({ empty, base }) => {
+    CP.archive = empty;
+    await cpLoadShoots();
+    const error = new TypeError('имя съёмки, адрес пользователя и токен должны остаться в браузере');
+    const event = new ErrorEvent('error', { filename: base + 'cp-app.js?v=2.0.135&private=SECRET', lineno: 123, error });
+    window.dispatchEvent(event);
+    window.dispatchEvent(event);
+    console.error('[CP] Проверка', { status: 403, body: 'SECRET', url: 'https://example.test/SECRET' });
+  }, { empty, base });
+  await reportResponse;
+  const report = CLIENT_REPORTS.findLast(row => row.events.some(item => item.kind === 'exception' && item.line === 123));
+  check('диагностика автоматически отправляет пустую витрину, ошибку приложения и HTTP-статус без содержимого консоли',
+    report && /^[a-f0-9]{12}$/.test(report.session) && report.events.filter(item => item.kind === 'exception').length === 1
+    && report.events.some(item => item.kind === 'exception' && item.file === 'cp-app.js' && item.name === 'TypeError')
+    && report.events.some(item => item.kind === 'console' && item.status === 403)
+    && report.events.some(item => item.kind === 'empty' && item.stage === 'catalog')
+    && !/SECRET|TESTTOKEN|диагностики|имя съёмки|example\.test/.test(JSON.stringify(report)));
+  await page.close();
+  DIRS.delete(empty);
+}
 
 async function retouchTransferChecks(ctx, base) {
   const page = await ctx.newPage();
@@ -1111,6 +1145,7 @@ async function articleFolderChecks(ctx, base) {
   /* фоновое зеркало всех съёмок (2.0.119) пишет в отборы и выработку само — в тестах включаем только там, где проверяем его */
   await ctx.addInitScript(() => { window.cpNoMirrorAll = true; });
   if (process.env.CP_ARTICLE_ONLY) {
+    await diagnosticsChecks(ctx, base);
     await downloadReliabilityChecks(ctx, base);
     await retouchTransferChecks(ctx, base);
     await retouchLookChecks(ctx, base);
@@ -4404,6 +4439,7 @@ async function articleFolderChecks(ctx, base) {
     await old.close();
   }
 
+  await diagnosticsChecks(ctx, base);
   await downloadReliabilityChecks(ctx, base);
   await retouchTransferChecks(ctx, base);
   await retouchLookChecks(ctx, base);

@@ -21,7 +21,7 @@ var CP_SHOW_DL = false;
 
 /* Номер версии: каждая правка — новая версия (tools/release.py, CHANGELOG.md).
    Виден на витрине под названием — по нему понятно, куда откатываться. */
-var CP_VERSION = '2.0.134';
+var CP_VERSION = '2.0.135';
 
 var CP_CONFIG = {
   /* ClientID приложения на oauth.yandex.ru (не секрет). */
@@ -176,6 +176,7 @@ function cpDel(k) { try { localStorage.removeItem(k); } catch (e) { } }
     + '  <div class="cp-brand">CONTENT PULSE<small>ВИТРИНА СЪЁМОК · <span id="cpVersion" title="Номер версии программы — список версий в CHANGELOG.md">' + CP_VERSION + '</span></small></div>'
     + '  <div class="cp-sp"></div>'
     + '  <span class="cp-user" id="cpUser"></span>'
+    + '  <button id="cpDiagCopy" title="Технические события отправляются в Яндекс Cloud. Нажмите, чтобы скопировать отчёт.">Диагностика</button>'
     + '  <button id="cpLogout" style="display:none">Выйти</button>'
     + '  <button id="cpShelfClose" style="display:none">Вернуться к съёмке</button>'
     + '</div>'
@@ -187,6 +188,9 @@ function cpDel(k) { try { localStorage.removeItem(k); } catch (e) { } }
     + '</div>'
     + '<div class="cp-shelf-list" id="cpShelfList"></div>';
   document.body.appendChild(shelf);
+  var diagnostics = document.getElementById('cpDiagCopy');
+  if (window.cpDiagnostics) diagnostics.onclick = function () { cpDiagnostics.copy(); };
+  else diagnostics.remove();
 
   var menu = document.createElement('div');
   menu.className = 'cp-menu';
@@ -283,6 +287,7 @@ function cpPasteToken() {
 }
 
 function cpHandleError(e, what) {
+  if (window.cpDiagnostics) cpDiagnostics.record('action', e);
   if (e && e.status === 401) {
     cbToast('Вход истёк — войдите заново');
     cpLogout();
@@ -297,6 +302,7 @@ function cpHandleError(e, what) {
 /* ---------- витрина ---------- */
 
 function cpShowShelf() {
+  if (window.cpDiagnostics) cpDiagnostics.stage('login');
   document.getElementById('cpLog').classList.remove('cp-open');
   var shelf = document.getElementById('cpShelf');
   shelf.classList.add('cp-open');
@@ -330,18 +336,24 @@ function cpShowShelf() {
 }
 
 function cpLoadShoots() {
+  if (window.cpDiagnostics) cpDiagnostics.stage('catalog');
   var list = document.getElementById('cpShelfList');
   list.innerHTML = '<div class="cp-empty">Загружаю съёмки из ' + cbEsc(CPDisk.showPath(CP.archive)) + '...</div>';
   return CPDisk.listShoots(CP.archive).then(function (dirs) {
     CP.shoots = dirs;
+    if (window.cpDiagnostics && !dirs.length) {
+      cpDiagnostics.record(typeof cpCatalog === 'function' && cpCatalog() && !cpCatDirs('source').length ? 'no-source' : 'empty');
+    }
     cpRenderShoots();
   }, function (e) {
     if (e.status === 404) {
+      if (window.cpDiagnostics) cpDiagnostics.record('action', e);
       list.innerHTML = '<div class="cp-empty">Папка ' + cbEsc(CPDisk.showPath(CP.archive))
         + ' не найдена на Диске. Откройте папку архива на Яндекс Диске в браузере и вставьте адрес из адресной строки в «Архив съёмок» (шестерёнка) — подходит и личный Диск, и общий диск компании</div>';
       return;
     }
     if (e.status === 403 && CPDisk.isVd(CP.archive)) {
+      if (window.cpDiagnostics) cpDiagnostics.record('action', e);
       list.innerHTML = '<div class="cp-empty">Нет доступа к общему диску: у вашего аккаунта нет прав на чтение этого общего диска, '
         + 'или вход в Content Pulse был до того, как их выдали. Попросите администратора Яндекс 360 дать доступ, затем «Выйти» и войти снова.</div>';
       return;
@@ -512,6 +524,7 @@ function cpOpenShoot(path, name, stage) {
 }
 
 function cpOpenShootNow(path, name, stage) {
+  if (window.cpDiagnostics) cpDiagnostics.stage('shoot');
   cbBusyShow('Открываю съёмку ' + name + ': читаю сохранённый отбор...', 0.1);
   /* обход папок идёт параллельно с чтением отбора (или уже идёт с витрины) */
   var walk = cpWalk(path);
@@ -2826,6 +2839,7 @@ cbSetProjectName = (function (orig) {
 
 CPDisk.setProxy(CP_CONFIG.proxy);
 cpReadToken();
+if (window.cpDiagnostics) cpDiagnostics.schedule();
 cpSetTitle();
 
 /* ---------- просмотр кадра крупно ----------

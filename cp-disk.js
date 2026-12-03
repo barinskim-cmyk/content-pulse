@@ -590,6 +590,7 @@ var CPDisk = (function () {
     setProxy: function (u) { proxy = (u || '').replace(/\/+$/, ''); },
     hasProxy: function () { return !!proxy; },
     proxyPreview: proxyPreview, proxyPreviews: proxyPreviews, proxyDlTest: proxyDlTest, proxyZip: proxyZip, proxyBench: proxyBench, proxyMpu: proxyMpu, proxyFile: proxyFile, proxyCopy: proxyCopy, proxyProps: proxyProps,
+    proxyDiagnostics: function (report) { return proxyReq({ a: 'client-report' }, { method: 'POST', body: report, as: 'json', timeout: 8000, retries: 0 }); },
     hasToken: function () { return !!token; },
     isPhoto: function (name) { return PHOTO_RE.test(name || ''); },
     mkdir: mkdir,

@@ -410,7 +410,7 @@ function openS3Upload(key, length, query, contentType) {
 }
 
 /** Короткий запрос к бакету (тело — строка). */
-function s3Call(method, key, query, body, headers) {
+function s3Call(method, key, query, body, headers, timeout) {
   const https = require('https');
   const signed = s3Sign(method, key, query || {}, headers || {});
   return new Promise((resolve, reject) => {
@@ -419,6 +419,7 @@ function s3Call(method, key, query, body, headers) {
       let t = ''; r.on('data', (c) => { t += c; }); r.on('end', () => resolve({ status: r.statusCode, body: t }));
     });
     req.on('error', reject);
+    if (timeout) req.setTimeout(timeout, () => req.destroy(new Error('Хранилище не ответило')));
     if (body) req.write(body);
     req.end();
   });
@@ -993,6 +994,48 @@ async function doZipPart(token, req, openPart) {
   }
 }
 
+async function logClientReport(event, origin, token, headers) {
+  if (event.httpMethod !== 'POST') return json(405, { error: 'Нужен POST' }, headers);
+  if (!ALLOWED_ORIGINS.includes(origin)) return json(403, { error: 'Диагностика доступна с рабочего сайта' }, headers);
+  if (!event.body || event.body.length > 8192) return json(400, { error: 'Некорректный размер отчёта' }, headers);
+  let report;
+  try { report = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body); }
+  catch { return json(400, { error: 'Тело не JSON' }, headers); }
+  if (!report || typeof report.session !== 'string' || !/^[a-f0-9]{12}$/.test(report.session)
+    || !Array.isArray(report.events) || !report.events.length || report.events.length > 8) {
+    return json(400, { error: 'Некорректный отчёт' }, headers);
+  }
+  const choice = (value, values) => values.includes(value) ? value : '';
+  const number = (value, min, max) => Number.isInteger(value) && value >= min && value <= max ? value : min;
+  const events = report.events.filter(row => row && typeof row === 'object').map(row => ({
+    kind: choice(row.kind, ['exception', 'promise', 'script', 'console', 'action', 'empty', 'no-source', 'manual']),
+    stage: choice(row.stage, ['boot', 'login', 'catalog', 'shoot']),
+    file: typeof row.file === 'string' && /^(?:index\.html|cp-[a-z]{2,20}\.js)$/.test(row.file) ? row.file : '',
+    line: number(row.line, 0, 20000),
+    name: choice(row.name, ['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'AbortError', 'SecurityError',
+      'NotAllowedError', 'QuotaExceededError', 'NetworkError', 'DiskError']),
+    status: number(row.status, -1, 599), timeout: row.timeout === true,
+  })).filter(row => row.kind);
+  if (!events.length) return json(400, { error: 'Нет диагностических событий' }, headers);
+  const auth = await fetch(API + '?fields=user.uid', {
+    headers: { Authorization: 'OAuth ' + token }, signal: AbortSignal.timeout(3500),
+  }).catch(() => null);
+  if (!auth || auth.status >= 500) return json(503, { error: 'Не удалось проверить вход' }, headers);
+  if (!auth.ok) return json(401, { error: 'Требуется действующий вход' }, headers);
+  if (!s3Ready()) return json(503, { error: 'Хранилище диагностики недоступно' }, headers);
+  const timestamp = new Date().toISOString();
+  const payload = JSON.stringify({ timestamp,
+    session: report.session, platform: choice(report.platform, ['windows', 'mac', 'linux', 'android', 'ios', 'other']),
+    browser: choice(report.browser, ['Edg', 'Chrome', 'Chromium', 'Firefox', 'Safari', 'other']),
+    major: number(report.major, 0, 999), version: typeof report.version === 'string' && /^\d{1,3}\.\d{1,3}\.\d{1,5}$/.test(report.version) ? report.version : 'unknown', events,
+  });
+  /* Этот префикс закрыт и подпадает под действующее правило удаления exports/. */
+  const key = 'exports/_cp_diagnostics/' + timestamp.slice(0, 10) + '/' + report.session + '/' + crypto.randomBytes(8).toString('hex') + '.json';
+  const saved = await s3Call('PUT', key, {}, payload, { 'Content-Type': 'application/json' }, 3000).catch(() => null);
+  if (!saved || saved.status !== 200) return json(503, { error: 'Хранилище не подтвердило запись' }, headers);
+  return json(200, { ok: true }, headers);
+}
+
 module.exports.handler = async function (event) {
   const headers = event.headers || {};
   const origin = headers.Origin || headers.origin || '';
@@ -1007,6 +1050,7 @@ module.exports.handler = async function (event) {
   if (!token) return json(401, { error: 'Нет токена Яндекс Диска' }, h);
 
   try {
+    if (a === 'client-report') return await logClientReport(event, origin, token, h);
     if (a === 'preview') {
       if (!q.path) return json(400, { error: 'Нет path' }, h);
       const meta = await disk(token, 'GET', '/resources', { path: q.path, preview_size: q.size || 'XL', preview_crop: 'false', fields: 'preview,name,type' });
