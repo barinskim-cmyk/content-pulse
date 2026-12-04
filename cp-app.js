@@ -21,7 +21,7 @@ var CP_SHOW_DL = false;
 
 /* Номер версии: каждая правка — новая версия (tools/release.py, CHANGELOG.md).
    Виден на витрине под названием — по нему понятно, куда откатываться. */
-var CP_VERSION = '2.0.138';
+var CP_VERSION = '2.0.139';
 
 var CP_CONFIG = {
   /* ClientID приложения на oauth.yandex.ru (не секрет). */
@@ -1099,9 +1099,33 @@ function cpMerge3(base, local, remote) {
   local = cpRemapLocal(local, remote);
   var out = cpClone(remote);
   ['cards', 'containers', 'templates'].forEach(function (k) { out[k] = cpMergeById(base[k], local[k], remote[k]); });
+  var remotePhotos = remote.photos || [];
+  var remoteIds = new Set(remotePhotos.filter(Boolean).map(function (p) { return p.id; }));
+  /* При замене отбора на Диске открытая вкладка не должна вернуть удалённые кадры. */
+  var removed = new Set();
+  if (Array.isArray(remote.photos)) {
+    (base.photos || []).forEach(function (p) { if (p && !remoteIds.has(p.id)) removed.add(p.id); });
+  }
   var ph = {}, photos = [];
-  (remote.photos || []).concat(local.photos || []).forEach(function (p) { if (p && !ph[p.id]) { ph[p.id] = true; photos.push(p); } });
+  remotePhotos.concat(local.photos || []).forEach(function (p) {
+    if (p && !removed.has(p.id) && !ph[p.id]) { ph[p.id] = true; photos.push(p); }
+  });
   out.photos = photos;
+  if (removed.size) {
+    var keep = function (id) { return !removed.has(id); };
+    out.cards = out.cards.map(function (card) {
+      var next = Object.assign({}, card);
+      if (Array.isArray(card.pids)) next.pids = card.pids.filter(keep);
+      if (Array.isArray(card.cpAutoSeen)) next.cpAutoSeen = card.cpAutoSeen.filter(keep);
+      if (Array.isArray(card.slots)) next.slots = card.slots.map(function (slot) {
+        return slot && !keep(slot.pid) ? Object.assign({}, slot, { pid: null }) : slot;
+      });
+      return next;
+    });
+    out.containers = out.containers.map(function (cont) {
+      return Array.isArray(cont.photoIds) ? Object.assign({}, cont, { photoIds: cont.photoIds.filter(keep) }) : cont;
+    });
+  }
   out.nextId = Math.max(+local.nextId || 0, +remote.nextId || 0);
   var bm = (base.meta || {}).cp || {}, lm = (local.meta || {}).cp || {}, rm = (remote.meta || {}).cp || {};
   out.meta = out.meta || {};
@@ -1121,6 +1145,9 @@ function cpMerge3(base, local, remote) {
     if (v === undefined) delete cp[k]; else cp[k] = cpClone(v);
   });
   ['status', 'cardStatus', 'downloads', 'likes', 'folderTags', 'delivered', 'rv', 'ap2', 'q'].forEach(function (k) { if (!isMap(cp[k])) cp[k] = {}; });
+  if (removed.size) ['status', 'downloads', 'likes', 'brak'].forEach(function (k) {
+    if (cp[k]) removed.forEach(function (id) { delete cp[k][id]; });
+  });
   var seen = {}, ev = [];
   (rm.events || []).concat(lm.events || []).forEach(function (e) {
     var key = e.ts + '|' + e.action + '|' + e.actor + '|' + JSON.stringify(e.items || []);

@@ -1278,6 +1278,32 @@ async function articleFolderChecks(ctx, base) {
   }
   await page.waitForTimeout(300);
   check('конфликт: новая часть съёмки не потерялась', await page.evaluate(() => App.photos.some(p => /d\.jpg$/.test(p.disk || ''))));
+  const cleanedMerge = await page.evaluate(() => {
+    const old = { id: 'old', disk: 'disk:/old.jpg' }, live = { id: 'live', disk: 'disk:/live.jpg' }, added = { id: 'added', disk: 'disk:/added.jpg' };
+    const base = { photos: [old, live], cards: [{ id: 'card', title: 'исходная', pids: ['old', 'live'], cpAutoSeen: ['old', 'live'], slots: [{ pid: 'old' }] }],
+      containers: [{ id: 'extra', photoIds: ['old'] }], meta: { cp: { likes: { old: { by: 'Кто-то' } } } } };
+    const local = cpClone(base), remote = cpClone(base);
+    local.photos.push(added);
+    local.cards[0].title = 'новое название';
+    local.cards[0].pids.push('added');
+    local.containers[0].photoIds.push('added');
+    local.meta.cp.likes.old = { by: 'Другой пользователь' };
+    local.meta.cp.likes.live = { by: 'Коллега' };
+    local.meta.cp.brak = { old: 'disk:/archive/old.jpg' };
+    remote.photos = [live];
+    remote.cards[0].pids = ['live'];
+    remote.cards[0].cpAutoSeen = ['live'];
+    remote.cards[0].slots[0].pid = null;
+    remote.containers[0].photoIds = [];
+    remote.meta.cp.likes = {};
+    const merged = cpMerge3(base, local, remote);
+    const card = merged.cards[0], meta = merged.meta.cp;
+    return { photos: merged.photos.map(p => p.id), pids: card.pids, seen: card.cpAutoSeen, slot: card.slots[0].pid,
+      title: card.title, extra: merged.containers[0].photoIds, likes: Object.keys(meta.likes), brak: Object.keys(meta.brak) };
+  });
+  check('замена JSON на Диске: открытая вкладка сохраняет новые правки и не возвращает удалённые ссылки',
+    JSON.stringify(cleanedMerge) === JSON.stringify({ photos: ['live', 'added'], pids: ['live', 'added'], seen: ['live'], slot: null,
+      title: 'новое название', extra: ['added'], likes: ['live'], brak: [] }), JSON.stringify(cleanedMerge));
 
   /* журнал */
   await page.evaluate(() => document.getElementById('cpMenuLog').click());
