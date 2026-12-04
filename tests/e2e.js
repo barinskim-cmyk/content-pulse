@@ -25,7 +25,7 @@ const DIRS = new Set(['disk:', 'disk:/Архив', 'disk:/Архив/LM-1043', '
   /* съёмки по структуре SK: моделька (лук/артикул) и оптика (бренд/артикул) */
   'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST', 'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1', 'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74595_модель',
   'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74596_модель', 'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/видео',
-  'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74598_модель',
+  'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74598_модель', 'disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/2',
   'disk:/КАТАЛОГ', 'disk:/КАТАЛОГ/00_АРХИВ', 'disk:/КАТАЛОГ/00_АРХИВ/2026-11-01_SV_ПРЕДМЕТКА',
   'disk:/Архив/2026-09-21_SV_ОПТИКА_N', 'disk:/Архив/2026-09-21_SV_ОПТИКА_N/maxmara_оптика', 'disk:/Архив/2026-09-21_SV_ОПТИКА_N/maxmara_оптика/75327_оптика_N',
   /* общий диск Яндекс 360 (метка TESTVD): свои адреса API, пути vd:<метка>:disk:/… */
@@ -39,6 +39,7 @@ const FILES = new Map([
   ['disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74595_модель/manekin.jpg', Buffer.from('N'.repeat(130))],
   ['disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/1/74596_модель/manekin2.jpg', Buffer.from('Q'.repeat(140))],
   ['disk:/Архив/2026-09-21_SV_ОПТИКА_N/maxmara_оптика/75327_оптика_N/s1.jpg', Buffer.from('S'.repeat(150))],
+  ['disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/2/other-look.jpg', Buffer.from('O'.repeat(160))],
   ['disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/видео/clip.mp4', Buffer.from('V'.repeat(500))],
   ['disk:/Архив/2026-10-27_SV_МОДЕЛЬ_МУЖ_TEST/видео/.DS_Store', Buffer.from('x')],
   ['vd:TESTVD:disk:/01_ИСХОДНИКИ/2026-11-06_SV_ПРЕДМЕТКА_VD/zarina/76001_предм/p1.jpg', Buffer.from('P'.repeat(110))],
@@ -1453,7 +1454,7 @@ async function articleFolderChecks(ctx, base) {
   await page.waitForSelector('#cpPanel.cp-open [data-cp-fold]', { timeout: 10000 });
   check('тип съёмки по названию виден на панели', (await page.textContent('#cpPanel .cp-panel-head small')).includes('Модельная'));
   await page.dblclick('.cp-shoot');
-  await page.waitForFunction(() => CP.shoot && /МОДЕЛЬ/.test(CP.shoot.name) && App.photos.length === 3 && !document.getElementById('cpShelf').classList.contains('cp-open'), null, { timeout: 10000 });
+  await page.waitForFunction(() => CP.shoot && /МОДЕЛЬ/.test(CP.shoot.name) && App.photos.length === 4 && !document.getElementById('cpShelf').classList.contains('cp-open'), null, { timeout: 10000 });
   /* карточки товара по папкам артикулов собираются сами (2.0.93), пустая папка — пустая карточка */
   await page.waitForFunction(() => App.cards.filter(c => c.cpAuto).length === 3, null, { timeout: 8000 }).catch(() => {});
   check('карточки товара собираются сами при открытии съёмки, кнопки «Собрать карточки» больше нет', await page.evaluate(() =>
@@ -1488,19 +1489,29 @@ async function articleFolderChecks(ctx, base) {
   await page.evaluate(() => cpSyncPhotos(false));
   check('«Обновить съёмку» — повторная сборка: дублей нет, убранный руками кадр не возвращается', await page.evaluate(() =>
     App.cards.filter(c => c.cpAuto).length === 3 && App.cards.find(x => x.title === '74596').pids.length === 0));
-  /* «По карточке» включается вручную, затем галерея следует за карточкой. */
-  check('фильтр «по карточке» выключен по умолчанию', !(await page.isChecked('#cpFollowCard')));
-  await page.check('#cpFollowCard');
-  await page.evaluate(() => { document.querySelector('#cbCards .cb-card[data-cid="' + App.cards.find(c => c.title === '74598').id + '"]').click(); });
-  await page.waitForFunction(() => CP.folder === '1' && CP.folderByCard, null, { timeout: 3000 }).catch(() => {});
-  check('нажал на карточку — в галерее только её лук, карточка выделена', await page.evaluate(() =>
-    CP.folder === '1' && document.getElementById('cpFolderFilter').value === '1' && !!document.querySelector('#cbCards .cb-card.cp-card-active')),
-    await page.evaluate(() => JSON.stringify([CP.folder, CP.folderByCard, CP.activeCard])));
+  check('в новом профиле «по карточке» включено без сохранённой настройки', await page.isChecked('#cpFollowCard')
+    && await page.evaluate(() => localStorage.getItem('cp_follow_card') === null));
+  const galleryNames = () => page.locator('#cbTrayGrid .cb-thumb').evaluateAll(thumbs =>
+    thumbs.map(el => cbPhotoById(el.dataset.pid).name).sort());
+  await page.selectOption('#cpFolderFilter', '');
+  check('до выбора карточки в галерее видны оба лука', (await galleryNames()).includes('other-look.jpg'));
+  const emptyCard = await page.evaluate(() => App.cards.find(c => c.title === '74598').id);
+  await page.locator('#cbCards .cb-card[data-cid="' + emptyCard + '"] .cb-num').click();
+  await page.waitForFunction(id => CP.activeCard === id && CP.folder === '1' && CP.folderByCard, emptyCard, { timeout: 3000 });
+  check('клик по карточке оставляет в галерее только кадры её лука', await page.inputValue('#cpFolderFilter') === '1'
+    && (await galleryNames()).join() === 'IMG_0101.jpg,manekin.jpg,manekin2.jpg');
   await page.uncheck('#cpFollowCard');
-  check('галочка «по карточке» снята — галерея показывает всё', await page.evaluate(() => CP.folder === '' && document.getElementById('cpFolderFilter').value === ''));
-  await page.evaluate(() => { document.querySelector('#cbCards .cb-card[data-cid="' + App.cards.find(c => c.title === '74595').id + '"]').click(); });
-  await page.waitForTimeout(100);
-  check('без галочки нажатие на карточку галерею не переключает', await page.evaluate(() => CP.folder === ''));
+  check('галочка «по карточке» снята — видны оба лука', await page.inputValue('#cpFolderFilter') === ''
+    && (await galleryNames()).includes('other-look.jpg'));
+  const otherCard = await page.evaluate(() => App.cards.find(c => c.title === '74595').id);
+  await page.locator('#cbCards .cb-card[data-cid="' + otherCard + '"] .cb-num').click();
+  await page.waitForFunction(id => CP.activeCard === id, otherCard);
+  check('без галочки нажатие на карточку галерею не переключает', await page.inputValue('#cpFolderFilter') === ''
+    && (await galleryNames()).includes('other-look.jpg'));
+  const reopened = await ctx.newPage();
+  await reopened.goto(base, { waitUntil: 'domcontentloaded' });
+  check('ручное отключение «по карточке» сохраняется при повторном открытии', !(await reopened.isChecked('#cpFollowCard')));
+  await reopened.close();
   await page.check('#cpFollowCard');
   await page.evaluate(() => { CP.folder = ''; CP.folderByCard = false; cbRenderTray(); });
   await page.click('#cbCards .cb-card[data-cid="' + (await page.evaluate(() => App.cards.find(c => c.title === '74595').id)) + '"] [data-cp-card-brak]');
@@ -2313,7 +2324,7 @@ async function articleFolderChecks(ctx, base) {
   }
   check('«скачать всё» из исходников: структура как на Диске, кадр карточки артикула — в папке артикула (и кадр лука, попавший в карточку)',
     zVid.some(n => /_TEST\/1\/74595_модель\/IMG_0101\.jpg$/.test(n)) && zVid.some(n => /_TEST\/1\/74595_модель\/manekin\.jpg$/.test(n)) && !zVid.some(n => /_TEST\/74595\//.test(n)), zVid.join(' | '));
-  check('«Все файлы»: кадры в архиве, видео в архив не попало', !zVid.some(n => /clip\.mp4$/.test(n)) && zVid.filter(n => /\.jpg$/.test(n)).length === 3, zVid.join(' | '));
+  check('«Все файлы»: кадры в архиве, видео в архив не попало', !zVid.some(n => /clip\.mp4$/.test(n)) && zVid.filter(n => /\.jpg$/.test(n)).length === 4, zVid.join(' | '));
 
   /* дерево папок на панели: раскрыть до последнего уровня, отметить одну вложенную, статусы вложенных */
   check('папки с вложенными — кнопка «папок: N», вложенные скрыты', await page.evaluate(() =>
@@ -2324,7 +2335,7 @@ async function articleFolderChecks(ctx, base) {
     return /на ретуши 2/.test(row('1/74595_модель').textContent) && /· 2/.test(row('1/74595_модель').textContent) && /· 0/.test(row('1/74598_модель').textContent) && /на ретуши 1/.test(row('1/74596_модель').textContent);
   }), await page.evaluate(() => [...document.querySelectorAll('#cpPanel .cp-fold-sub')].map(r => r.textContent).join(' | ')));
   await page.check('[data-cp-fold="1/74596_модель"]');
-  check('отмечена вложенная папка — в скачивание идёт только она', /Будет скачано: 1 из 3/.test(await page.textContent('#cpPanel .cp-sum')), await page.textContent('#cpPanel .cp-sum'));
+  check('отмечена вложенная папка — в скачивание идёт только она', /Будет скачано: 1 из 4/.test(await page.textContent('#cpPanel .cp-sum')), await page.textContent('#cpPanel .cp-sum'));
   await page.check('[data-cp-fold="1"]');
   check('отметил лук — вложенные отмечены вместе с ним и заблокированы', await page.evaluate(() =>
     document.querySelector('[data-cp-fold="1/74596_модель"]').checked && document.querySelector('[data-cp-fold="1/74596_модель"]').disabled && !CP.sel.folders['1/74596_модель']));

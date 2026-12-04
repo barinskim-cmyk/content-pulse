@@ -249,7 +249,7 @@ function cpCardFolder(card) {
   return common.slice(0, depth).join('/');
 }
 
-function cpFollowOn() { return cpGet('cp_follow_card', '0') === '1'; }
+function cpFollowOn() { return cpGet('cp_follow_card', '1') === '1'; }
 
 function cpSetActiveCard(id) {
   if (CP.shoot && CP.activeCard !== id && typeof cpReleaseArticleJobs === 'function') {
