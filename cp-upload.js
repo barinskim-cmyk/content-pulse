@@ -501,7 +501,7 @@ function cpTransitCheck(items, since) {
     if (!x.op) return viaMeta();
     return CPDisk.opStatus(x.op).then(function (s) {
       if (s === 'success') { x.st = 'done'; return; }
-      if (s !== 'failed') return;
+      if (s !== 'failed') return viaMeta();
       x.st = 'retry'; x.op = '';
       return viaMeta().then(function () { if (x.st === 'retry') again.push(x); });
     }, viaMeta);
@@ -525,10 +525,23 @@ function cpTransitCheck(items, since) {
   });
 }
 
+function cpTransitFileList(paths) {
+  return paths.slice(0, 3).join(', ') + (paths.length > 3 ? ' и ещё ' + (paths.length - 3) : '');
+}
+
 function cpTransitText(items) {
-  var n = items.length, d = items.filter(function (x) { return x.st === 'done'; }).length, lost = items.filter(function (x) { return x.st === 'lost'; });
-  return 'Диск забирает файлы из Облака: ' + d + ' из ' + n + (lost.length ? ' · не удалось: ' + lost.length + ' (' + lost.slice(0, 3).map(function (x) { return x.path.split('/').pop(); }).join(', ') + ')' : '')
-    + (d + lost.length < n ? ' · компьютер можно выключать — витрина доследит при следующем открытии' : ' · всё на Диске');
+  var n = items.length, done = 0, pending = [], lost = [];
+  items.forEach(function (x) {
+    if (x.st === 'done') done++;
+    else (x.st === 'lost' ? lost : pending).push(x.path.split('/').pop());
+  });
+  var count = done + ' из ' + n;
+  if (done === n) return 'Загрузка завершена: ' + count;
+  var text = 'На Диске: ' + count;
+  if (lost.length) text += ' · не доехало: ' + cpTransitFileList(lost);
+  if (pending.length) text += ' · ждём подтверждения: ' + cpTransitFileList(pending)
+    + ' · компьютер можно выключать — витрина доследит при следующем открытии';
+  return text;
 }
 
 /** Пока окно загрузки открыто — показывать, как Диск забирает файлы. */
@@ -574,10 +587,14 @@ function cpTransitScan() {
             if (x.st === 'lost') nLost++;
             var sh = (CP.shoots || []).filter(function (d) { return x.path.indexOf(d.path.replace(/\/+$/, '') + '/') === 0; })[0];
             if (!sh) return;
-            var e = map[sh.path] = map[sh.path] || { n: 0, done: 0, lost: [], src: [] };
+            var e = map[sh.path] = map[sh.path] || { n: 0, done: 0, pending: [], lost: [], src: [] };
+            var rel = x.path.slice(sh.path.replace(/\/+$/, '').length + 1);
             e.n++;
             if (x.st === 'done') e.done++;
-            if (x.st === 'lost') { e.lost.push(x.path.split('/').pop()); if (e.src.indexOf(f.path) === -1) e.src.push(f.path); }
+            else if (x.st === 'lost') {
+              e.lost.push(rel);
+              if (e.src.indexOf(f.path) === -1) e.src.push(f.path);
+            } else e.pending.push(rel);
           });
           /* Разбор 10.11: раньше запись удалялась, как только не осталось едущих, — и про файлы, которые
              Диск так и не забрал («не удалось»), никто не узнавал. Теперь она остаётся, пока её не уберут. */
@@ -589,7 +606,7 @@ function cpTransitScan() {
     }).then(function () {
       CP.transit = map;
       if (CP.shoots) cpRenderShoots();
-      return Object.keys(map).some(function (k) { return map[k].done + map[k].lost.length < map[k].n; });
+      return Object.keys(map).some(function (k) { return map[k].pending.length > 0; });
     });
   }, function () { CP.transit = {}; return false; }).then(function (more) {
     _cpTransitBusy = false;
@@ -615,12 +632,14 @@ cpRenderShoots = (function (orig) {
     /* «едет на Диск: N из M» — файлы, которые Диск ещё забирает из Облака */
     if (list) Object.keys(CP.transit || {}).forEach(function (p) {
       var t = CP.transit[p], row = list.querySelector('.cp-shoot[data-path="' + (window.CSS && CSS.escape ? CSS.escape(p) : p) + '"]');
-      if (!row || t.done >= t.n || row.querySelector('.cp-transit')) return;
-      var lost = t.lost || [];
-      if (t.done + lost.length < t.n) row.insertAdjacentHTML('beforeend', '<div class="cp-transit">едет на Диск: ' + t.done + ' из ' + t.n + '</div>');
-      if (lost.length) {
-        row.insertAdjacentHTML('beforeend', '<div class="cp-transit cp-transit-lost" title="' + cbEsc(lost.join(', ')) + '">не доехало до Диска: ' + lost.length
-          + ' — загрузите ещё раз: ' + cbEsc(lost.slice(0, 3).join(', ')) + (lost.length > 3 ? ' и ещё ' + (lost.length - 3) : '')
+      if (!row || row.querySelector('.cp-transit')) return;
+      var count = t.done + ' из ' + t.n;
+      var summary = t.done === t.n ? 'Загрузка завершена: ' + count : 'На Диске: ' + count;
+      if (t.pending.length) summary += ' · ждём подтверждения: ' + cpTransitFileList(t.pending);
+      row.insertAdjacentHTML('beforeend', '<div class="cp-transit">' + cbEsc(summary) + '</div>');
+      if (t.lost.length) {
+        row.insertAdjacentHTML('beforeend', '<div class="cp-transit cp-transit-lost" title="' + cbEsc(t.lost.join(', ')) + '">не доехало до Диска: ' + t.lost.length
+          + ' — загрузите ещё раз: ' + cbEsc(cpTransitFileList(t.lost))
           + ' <a href="#" data-cp-transit-clear="' + cbEsc((t.src || []).join('|')) + '">убрать отметку</a></div>');
       }
     });

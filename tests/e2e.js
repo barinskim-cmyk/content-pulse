@@ -3588,11 +3588,11 @@ async function articleFolderChecks(ctx, base) {
     const puts = SPEED_PUTS.slice(put0);
     check('«Всё в Облаке»: кадры, потом видео (большое — кусками)', /Всё в Облаке: файлов 3[^]*[Кк]омпьютер можно выключать/.test(await page.textContent('#cpSrcUp'))
       && puts.length === 5 && /#\d$/.test(puts[2]) && /#\d$/.test(puts[4]) && !/#/.test(puts[0]) && !/#/.test(puts[1]), JSON.stringify(puts));
-    await page.waitForFunction(() => /всё на Диске/.test((document.getElementById('cpSrcUp') || {}).textContent || ''), null, { timeout: 20000 }).catch(() => {});
+    await page.waitForFunction(() => /Загрузка завершена:/.test((document.getElementById('cpSrcUp') || {}).textContent || ''), null, { timeout: 20000 }).catch(() => {});
     for (let i = 0; i < 30 && !REMOVED.some(p => /_в_пути\/.+\.json$/.test(p)); i++) await page.waitForTimeout(100);
     check('Диск забрал всё сам (видео собрано из кусков), не забранный с первого раза — попросил ещё раз; «в пути» удалено',
       String(FILES.get('disk:/Архив/' + CS + '/видео/big.mp4') || '') === 'V'.repeat(250) && String(FILES.get('disk:/Архив/' + CS + '/1/b.jpg') || '') === 'B'.repeat(70)
-      && CLOUD_FETCH.filter(p => /\/1\/b\.jpg$/.test(p)).length === 2 && /Диск забирает файлы из Облака: 3 из 3/.test(await page.textContent('#cpSrcUp'))
+      && CLOUD_FETCH.filter(p => /\/1\/b\.jpg$/.test(p)).length === 2 && /Загрузка завершена: 3 из 3/.test(await page.textContent('#cpSrcUp'))
       && REMOVED.some(p => /_в_пути\/.+\.json$/.test(p)), JSON.stringify([CLOUD_FETCH, REMOVED, await page.textContent('#cpSrcUp')]));
     await page.click('[data-cp-su="close"]');
     /* 2.0.100: кусок не взялся и с четырёх попыток — файл догружается отдельным проходом в конце, без сообщения */
@@ -3608,7 +3608,7 @@ async function articleFolderChecks(ctx, base) {
       await page.click('[data-cp-su="go"]');
       await page.waitForFunction(() => /Всё в Облаке: файлов \d/.test((document.getElementById('cpSrcUp') || {}).textContent || ''), null, { timeout: 15000 }).catch(() => {});
       const txt2 = await page.textContent('#cpSrcUp');
-      await page.waitForFunction(() => /всё на Диске/.test((document.getElementById('cpSrcUp') || {}).textContent || ''), null, { timeout: 20000 }).catch(() => {});
+      await page.waitForFunction(() => /Загрузка завершена:/.test((document.getElementById('cpSrcUp') || {}).textContent || ''), null, { timeout: 20000 }).catch(() => {});
       check('загрузка в Облако: файл не взялся пять раз подряд — догружен отдельным проходом, «не загрузилось» не пишется, файл на Диске',
         /Всё в Облаке: файлов 2/.test(txt2) && !/не загрузилось/.test(txt2) && CLOUD_PUT_FAIL.n === 0 && String(FILES.get('disk:/Архив/' + CS2 + '/1/b.jpg') || '') === 'B'.repeat(71), txt2.slice(0, 400));
       CLOUD_PUT_FAIL = null;
@@ -3646,13 +3646,31 @@ async function articleFolderChecks(ctx, base) {
     /* время записи — «час назад»: старше CP.transitKeepMs (2,5 суток) запись уже считается потерянной */
     FILES.set(MAN, Buffer.from(JSON.stringify({ ts: new Date(Date.now() - 3600000).toISOString(), items: [{ path: LATE, key: KEY, size: 33, op: '', st: 'retry', tries: 1 }] })));
     await page.evaluate(() => cpTransitScan());
-    await page.waitForFunction(() => /едет на Диск: 0 из 1/.test(document.getElementById('cpShelfList').textContent), null, { timeout: 5000 }).catch(() => {});
-    check('витрина: «едет на Диск: 0 из 1» у съёмки; Диск снова попросили забрать', /едет на Диск: 0 из 1/.test(await page.textContent('#cpShelfList')) && CLOUD_FETCH.includes(LATE), JSON.stringify(CLOUD_FETCH.slice(-2)));
+    await page.waitForFunction(() => /На Диске: 0 из 1/.test(document.getElementById('cpShelfList').textContent), null, { timeout: 5000 }).catch(() => {});
+    check('витрина: «На Диске: 0 из 1» у съёмки; Диск снова попросили забрать', /На Диске: 0 из 1/.test(await page.textContent('#cpShelfList')) && CLOUD_FETCH.includes(LATE), JSON.stringify(CLOUD_FETCH.slice(-2)));
     await page.waitForTimeout(500);
     await page.evaluate(() => cpTransitScan());
     for (let i = 0; i < 30 && FILES.has(MAN); i++) await page.waitForTimeout(100);
-    check('следующая сверка: доехало — «в пути» удалено, метки нет', !FILES.has(MAN) && String(FILES.get(LATE) || '') === 'L'.repeat(33) && !/едет на Диск/.test(await page.textContent('#cpShelfList')),
+    check('следующая сверка: загрузка завершена, запись «в пути» удалена', !FILES.has(MAN) && String(FILES.get(LATE) || '') === 'L'.repeat(33) && /Загрузка завершена: 1 из 1/.test(await page.textContent('#cpShelfList')),
       JSON.stringify([FILES.has(MAN), await page.textContent('#cpShelfList')]));
+    {
+      const GOOD = 'disk:/Архив/' + CS + '/1/a.jpg', PENDING = 'disk:/Архив/' + CS + '/1/ещё.jpg';
+      const op = 'old-pending', href = API + '/operations/' + op, before = CLOUD_FETCH.length;
+      OPS.set(op, 'in-progress');
+      FILES.set(PENDING, Buffer.from('Z'.repeat(10)));
+      FILES.set(MAN, Buffer.from(JSON.stringify({ ts: new Date().toISOString(), items: [
+        { path: GOOD, size: 60, op: href, st: 'going', tries: 1 },
+        { path: PENDING, size: 33, op: href, st: 'going', tries: 1 },
+      ] })));
+      const tile = page.locator('#cpShelfList .cp-shoot[data-name="' + CS + '"]');
+      await page.evaluate(() => cpTransitScan());
+      check('витрина считает полный файл при «in-progress» и показывает путь ещё не подтверждённого файла',
+        (await tile.textContent()).includes('На Диске: 1 из 2 · ждём подтверждения: 1/ещё.jpg') && FILES.has(MAN));
+      FILES.set(PENDING, Buffer.from('Z'.repeat(33)));
+      await page.evaluate(() => cpTransitScan());
+      check('при прежнем «in-progress» оба файла подтверждены по размеру, повторной загрузки нет',
+        (await tile.textContent()).includes('Загрузка завершена: 2 из 2') && !FILES.has(MAN) && OPS.get(op) === 'in-progress' && CLOUD_FETCH.length === before);
+    }
     /* разбор 10.11: файл, который Диск так и не забрал («не удалось»), не забывается */
     {
       const MAN2 = SD + '/_в_пути/lost.json', LOSTF = 'disk:/Архив/' + CS + '/1/lost.jpg';
@@ -4365,6 +4383,22 @@ async function articleFolderChecks(ctx, base) {
       check('файл переименовали — кадр тот же, имя и путь обновились', JSON.stringify(b1.y1) === '["y1_новое_имя.jpg","y1_новое_имя.jpg",false,true]', JSON.stringify(b1.y1));
       check('два одинаковых файла перенесли и переименовали — не угадываем: прежние «пропали», новые заведены; в журнале — «найдены на новом месте: 2», новые пути сохраняются',
         b1.grew === 2 && JSON.stringify(b1.t) === '["true",1,1]' && b1.ev === '2' && b1.label && b1.dirty, JSON.stringify(b1));
+      const missingPid = await t.evaluate(() => {
+        var p = App.photos.find(p => p.name === 't1.jpg');
+        cpMeta().likes[p.id] = { by: 'тест', ts: 'x' };
+        CP.folder = '';
+        cbRenderTray();
+        return p.id;
+      });
+      const missingThumb = t.locator('#cbTrayGrid .cb-thumb[data-pid="' + missingPid + '"]');
+      const liveCount = await t.evaluate(() => App.photos.filter(p => p.disk && !p.missing).length);
+      check('после перезаливки галерея считает кадры на Диске, отметки отсутствующих остаются в проекте',
+        await missingThumb.count() === 0 && (await t.textContent('#cpFolderFilter option[value=""]')) === 'Все папки · ' + liveCount
+        && await t.evaluate(id => !!cpMeta().likes[id], missingPid));
+      await t.check('#cpShowMissing');
+      check('отсутствующий кадр можно снова показать в галерее вместе с отметкой',
+        await missingThumb.count() === 1 && (await missingThumb.textContent()).includes('ЛАЙК'));
+      await t.uncheck('#cpShowMissing');
       await t.waitForFunction(() => !App.dirty && !CP.saving, null, { timeout: 8000 }).catch(() => {});
       const saved = JSON.parse(FILES.get(AS + '/_contentpulse.json').toString());
       check('новый путь кадра записан в отбор на Диске', saved.photos.some(p => p.id === b0.x3 && /\/brand\/x3\.jpg$/.test(p.disk)), JSON.stringify(saved.photos.filter(p => p.id === b0.x3)));

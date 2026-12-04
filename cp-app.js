@@ -21,7 +21,7 @@ var CP_SHOW_DL = false;
 
 /* Номер версии: каждая правка — новая версия (tools/release.py, CHANGELOG.md).
    Виден на витрине под названием — по нему понятно, куда откатываться. */
-var CP_VERSION = '2.0.137';
+var CP_VERSION = '2.0.138';
 
 var CP_CONFIG = {
   /* ClientID приложения на oauth.yandex.ru (не секрет). */
@@ -547,6 +547,7 @@ function cpOpenShootNow(path, name, stage) {
     CP.folder = '';
     CP.folderByCard = false;
     CP.activeCard = null;
+    CP.showMissingPhotos = false;
     CP.retouchMissing = {};
     /* в этом браузере остались несохранённые правки этой съёмки — возвращаем их */
     var bak = !stateError ? cpBackupGet(path) : null;
@@ -1880,13 +1881,19 @@ function cpPhotoInFolder(p) {
   return d === CP.folder || d.indexOf(CP.folder + '/') === 0;
 }
 
+function cpPhotoHiddenFromTray(p) {
+  return p.disk && p.missing && !CP.showMissingPhotos;
+}
+
 /** Список папок: первый и второй уровень, с числом кадров (включая вложенные). */
 function cpRenderFolderFilter() {
   var sel = document.getElementById('cpFolderFilter');
   if (!sel) return;
-  var counts = {}, root = 0, total = 0;
+  var counts = {}, root = 0, total = 0, missing = 0;
   App.photos.forEach(function (p) {
     if (!p.disk || (p.kind || 'photo') === 'ref') return;
+    if (p.missing) missing++;
+    if (cpPhotoHiddenFromTray(p)) return;
     total++;
     var d = cpRelDir(p);
     if (!d) { root++; return; }
@@ -1905,11 +1912,15 @@ function cpRenderFolderFilter() {
   var nl = CP.shoot ? Object.keys(cpMeta().likes).length : 0;
   var ll = document.getElementById('cpLikedLabel');
   if (ll) ll.textContent = 'только лайки · ' + nl;
+  var missingBox = document.getElementById('cpShowMissing');
+  missingBox.parentNode.style.display = missing ? '' : 'none';
+  missingBox.checked = !!CP.showMissingPhotos;
+  document.getElementById('cpMissingLabel').textContent = 'показать отсутствующие · ' + missing;
   var extra = '';
   if (CP.folder && CP.folder !== '/' && !counts[CP.folder]) {
     if (CP.folderByCard) {
       /* папку выбрала карточка (лук глубже второго уровня или пустой) — показываем её отдельным пунктом */
-      var n = App.photos.filter(function (p) { return p.disk && (p.kind || 'photo') !== 'ref' && cpPhotoInFolder(p); }).length;
+      var n = App.photos.filter(function (p) { return p.disk && (p.kind || 'photo') !== 'ref' && !cpPhotoHiddenFromTray(p) && cpPhotoInFolder(p); }).length;
       extra = '<option value="' + cbEsc(CP.folder) + '">' + cbEsc(CP.folder) + ' · ' + n + '</option>';
     } else CP.folder = '';
   }
@@ -1933,7 +1944,12 @@ function cpRenderFolderFilter() {
   row.style.marginTop = '6px';
   row.innerHTML = '<select id="cpFolderFilter" title="Показать только содержимое папки (со всеми вложенными)" style="width:100%"></select>'
     + '<label class="cp-liked-only" title="Кадры с лайком: двойной клик по кадру → «Лайк» или клавиша L"><input type="checkbox" id="cpLikedOnly"> <span id="cpLikedLabel">только лайки</span></label>';
+  row.insertAdjacentHTML('beforeend', '<label class="cp-liked-only" title="Кадры из проекта, чьи файлы не найдены в папке съёмки"><input type="checkbox" id="cpShowMissing"> <span id="cpMissingLabel"></span></label>');
   head.appendChild(row);
+  document.getElementById('cpShowMissing').onchange = function () {
+    CP.showMissingPhotos = this.checked;
+    cbRenderTray();
+  };
   document.getElementById('cpLikedOnly').onchange = function () {
     CP.likedOnly = this.checked;
     cbRenderTray();
@@ -1950,10 +1966,10 @@ function cpRenderFolderFilter() {
 cbRenderTray = (function (orig) {
   return function () {
     cpRenderFolderFilter();
-    if (!CP.shoot || (!CP.folder && !CP.likedOnly)) return orig.apply(this, arguments);
+    if (!CP.shoot) return orig.apply(this, arguments);
     var all = App.photos, likes = cpMeta().likes;
     App.photos = all.filter(function (p) {
-      return cpPhotoInFolder(p) && (!CP.likedOnly || !p.disk || !!likes[p.id]);
+      return !cpPhotoHiddenFromTray(p) && cpPhotoInFolder(p) && (!CP.likedOnly || !p.disk || !!likes[p.id]);
     });
     try { return orig.apply(this, arguments); }
     finally { App.photos = all; }
