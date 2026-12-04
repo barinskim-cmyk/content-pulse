@@ -249,7 +249,10 @@ function cpCardFolder(card) {
   return common.slice(0, depth).join('/');
 }
 
-function cpFollowOn() { return cpGet('cp_follow_card', '1') === '1'; }
+/* Новый ключ однократно сбрасывает выбор, сохранённый до 2.0.137. */
+var CP_FOLLOW_CARD_KEY = 'cp_follow_card_v2';
+
+function cpFollowOn() { return cpGet(CP_FOLLOW_CARD_KEY, '1') === '1'; }
 
 function cpSetActiveCard(id) {
   if (CP.shoot && CP.activeCard !== id && typeof cpReleaseArticleJobs === 'function') {
@@ -285,7 +288,7 @@ function cpSetActiveCard(id) {
     var box = document.getElementById('cpFollowCard');
     box.checked = cpFollowOn();
     box.onchange = function () {
-      cpSet('cp_follow_card', this.checked ? '1' : '0');
+      cpSet(CP_FOLLOW_CARD_KEY, this.checked ? '1' : '0');
       if (this.checked && CP.activeCard) cpSetActiveCard(CP.activeCard);
       else if (!this.checked && CP.folderByCard) { CP.folder = ''; CP.folderByCard = false; cbRenderTray(); }
     };

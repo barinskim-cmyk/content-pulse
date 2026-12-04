@@ -1156,6 +1156,7 @@ async function articleFolderChecks(ctx, base) {
     process.exit(results.some(r => !r[1]) ? 1 : 0);
   }
   const page = await ctx.newPage();
+  await page.addInitScript(() => { localStorage.setItem('cp_follow_card', '0'); });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
 
@@ -1489,8 +1490,8 @@ async function articleFolderChecks(ctx, base) {
   await page.evaluate(() => cpSyncPhotos(false));
   check('«Обновить съёмку» — повторная сборка: дублей нет, убранный руками кадр не возвращается', await page.evaluate(() =>
     App.cards.filter(c => c.cpAuto).length === 3 && App.cards.find(x => x.title === '74596').pids.length === 0));
-  check('в новом профиле «по карточке» включено без сохранённой настройки', await page.isChecked('#cpFollowCard')
-    && await page.evaluate(() => localStorage.getItem('cp_follow_card') === null));
+  check('после обновления «по карточке» включено, даже если его отключили в старой версии', await page.isChecked('#cpFollowCard')
+    && await page.evaluate(() => localStorage.getItem('cp_follow_card') === '0'));
   const galleryNames = () => page.locator('#cbTrayGrid .cb-thumb').evaluateAll(thumbs =>
     thumbs.map(el => cbPhotoById(el.dataset.pid).name).sort());
   await page.selectOption('#cpFolderFilter', '');
