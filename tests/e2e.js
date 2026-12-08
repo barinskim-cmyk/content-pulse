@@ -503,6 +503,85 @@ async function retouchTransferChecks(ctx, base) {
   await page.close();
 }
 
+async function retouchBrakChecks(ctx, base) {
+  const page = await ctx.newPage();
+  const cat = 'disk:/Проверка брака при отправке', name = '2026-11-25_СК_ТЕСТ';
+  const archive = cat + '/00_АРХИВ', root = cat + '/03_РЕТУШЬ';
+  const source = cat + '/01_ИСХОДНИКИ/' + name, destination = root + '/' + name;
+  const rejected = '071111', mixed = '071112', accepted = '071113';
+  const rejectedFile = mixed + '/брак.jpg', acceptedFile = mixed + '/отбор.jpg';
+  for (const dir of [archive, root, source + '/' + rejected, source + '/' + mixed, source + '/' + accepted]) {
+    const parts = dir.split('/');
+    for (let i = 2; i <= parts.length; i++) DIRS.add(parts.slice(0, i).join('/'));
+  }
+  for (const file of [rejected + '/весь-артикул.jpg', rejectedFile, acceptedFile, accepted + '/готов.jpg', 'добавлен.jpg']) {
+    FILES.set(source + '/' + file, Buffer.from(file));
+  }
+  await page.goto(base + '#access_token=TESTTOKEN&token_type=bearer');
+  await page.waitForFunction(() => window.CP && CP.booted);
+  await page.evaluate(async ({ cat, archive, source, root, name }) => {
+    await cpEnsureSettings();
+    CP.archive = cat;
+    cpSet('cp_catalog', cat);
+    CP.catalogList = [archive, root].map(path => ({ path, name: cpFolderBase(path) }));
+    Object.assign(CP.settings, { archive, retouch: root });
+    await cpOpenShootNow(source, name);
+  }, { cat, archive, source, root, name });
+  await page.waitForFunction(() => App.cards.length === 3 && App.cards.every(c => cpCardPids(c).length));
+  const ids = await page.evaluate(({ rejected, mixed, accepted, rejectedFile, source }) => {
+    const card = code => App.cards.find(c => c.cpArticle === code);
+    const photo = App.photos.find(p => p.disk === source + '/' + rejectedFile);
+    return { rejected: card(rejected).id, mixed: card(mixed).id, accepted: card(accepted).id, photo: photo.id };
+  }, { rejected, mixed, accepted, rejectedFile, source });
+
+  await page.check('[data-cp-ck="' + ids.rejected + '"]');
+  await page.click('[data-cp-batch="reshoot"]');
+  await page.check('#cpBrak input[value="photo"]');
+  await page.click('#cpBrak [data-cp-brak-go]');
+  await page.waitForFunction(id => cpMeta().cardStatus[id]?.s === 'reshoot' && !cpqCount(), ids.rejected);
+  await page.evaluate(id => cpDoAction('reshoot', [id], null), ids.photo);
+  await page.check('#cpBrak input[value="photo"]');
+  await page.fill('#cpBrakNote', 'Оставить в исходниках');
+  await page.click('#cpBrak [data-cp-brak-go]');
+  await page.waitForFunction(id => cpMeta().status[id]?.s === 'reshoot', ids.photo);
+  const archiveCopy = await page.evaluate(id => cpMeta().brak[id], ids.photo);
+
+  await page.click('[data-cp-o="all"]');
+  await page.click('[data-cp-batch="retouch"]');
+  await page.waitForFunction(id => cpMeta().cardStatus[id]?.s === 'retouch' && !cpBusyNow(), ids.accepted);
+  const preserved = () => page.evaluate(ids => cpMeta().cardStatus[ids.rejected]?.s === 'reshoot'
+    && cpMeta().status[ids.photo]?.s === 'reshoot' && cpMeta().status[ids.photo].note === 'Оставить в исходниках', ids);
+  const rejectedInRetouch = () => [...FILES.keys()].some(path => path.startsWith(destination + '/')
+    && (path.includes(rejected) || path.endsWith('/брак.jpg')));
+  check('«Отметить все» и «На ретушь» пропускают папку целиком и отдельный кадр в браке',
+    FILES.has(destination + '/' + acceptedFile) && FILES.has(destination + '/' + accepted + '/готов.jpg')
+    && !rejectedInRetouch() && FILES.has(source + '/' + rejected + '_брак/весь-артикул.jpg')
+    && FILES.has(source + '/' + rejectedFile) && FILES.has(archiveCopy) && await preserved());
+
+  await page.evaluate(id => {
+    const card = cbCardById(id);
+    card.pids.push(App.photos.find(p => p.name === 'добавлен.jpg').id);
+    cbRenderCards();
+    CP.checked = { [id]: true };
+    cbRenderOutline();
+  }, ids.mixed);
+  await page.click('[data-cp-batch="retouch"]');
+  await page.waitForFunction(() => !cpqCount() && !cpBusyNow());
+  check('отправка после сохранения правок копирует добавленный кадр и сохраняет брак',
+    FILES.has(destination + '/' + mixed + '/добавлен.jpg') && FILES.has(destination + '/' + acceptedFile)
+    && !rejectedInRetouch() && FILES.has(archiveCopy) && await preserved()
+    && await page.evaluate(id => cpMeta().events.some(e => e.action === 'queue_done' && e.note === 'На ретушь: ' + cbCardById(id).cpArticle), ids.mixed));
+
+  await page.evaluate(({ ids, rejectedFile, source, destination }) => {
+    const from = source + '/' + rejectedFile;
+    CPQ.add(CP.shoot, { kind: 'copy', label: 'Повтор ретуши', items: [{ from, path: destination + '/' + rejectedFile }],
+      after: { type: 'st', s: 'retouch', card: ids.mixed, map: { [from]: ids.photo } } });
+  }, { ids, rejectedFile, source, destination });
+  await page.waitForFunction(() => !cpqCount());
+  check('повтор из очереди перепроверяет брак перед копированием', !rejectedInRetouch() && await preserved());
+  await page.close();
+}
+
 async function retouchLookChecks(ctx, base) {
   const page = await ctx.newPage();
   const cat = 'disk:/Проверка структуры образов', name = '2026-11-25_СК_МОДЕЛЬ';
@@ -1146,6 +1225,7 @@ async function articleFolderChecks(ctx, base) {
   /* фоновое зеркало всех съёмок (2.0.119) пишет в отборы и выработку само — в тестах включаем только там, где проверяем его */
   await ctx.addInitScript(() => { window.cpNoMirrorAll = true; });
   if (process.env.CP_ARTICLE_ONLY) {
+    await retouchBrakChecks(ctx, base);
     await diagnosticsChecks(ctx, base);
     await downloadReliabilityChecks(ctx, base);
     await retouchTransferChecks(ctx, base);
@@ -1564,6 +1644,12 @@ async function articleFolderChecks(ctx, base) {
       && await page.evaluate(() => { var c = App.cards.find(x => x.title === '74595'), m = cpMeta(); return m.cardStatus[c.id].kind === 'style' && m.cardStatus[c.id].note === 'фон серый' && cpCardPids(c).every(pid => !!(m.brak || {})[pid]); }),
       [...FILES.keys()].filter(k => /брак/.test(k)).join(' | '));
   }
+  /* Для следующей карточки снимаем брак с общих кадров. Первая карточка остаётся в браке. */
+  await page.evaluate(() => {
+    const card = App.cards.find(c => c.title === '74595');
+    cpDoAction(null, cpCardPids(card), null);
+  });
+  await page.waitForFunction(() => !cpqCount());
   await page.evaluate(() => {
     var tpl = App.templates[0];
     cbAddCardFromTpl(tpl.id);
@@ -4517,6 +4603,7 @@ async function articleFolderChecks(ctx, base) {
   await retouchLookChecks(ctx, base);
   await stageWorkflowChecks(ctx, base);
   await articleFolderChecks(ctx, base);
+  await retouchBrakChecks(ctx, base);
   await browser.close(); srv.close();
   const failed = results.filter(r => !r[1]);
   console.log('\n' + (results.length - failed.length) + '/' + results.length + ' PASS');

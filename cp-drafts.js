@@ -262,6 +262,7 @@ function cpRunArticleSend(op, shoot) {
   var from = shoot.path.replace(/\/+$/, '') + '/' + op.article;
   var parent = op.article.indexOf('/') === -1 ? '' : cpParentDir(op.article) + '/';
   var leaf = cpFolderBase(op.article), letters = [], folder = op.destination, roots = [];
+  var retouch = op.stage === 'retouch';
   return cpDictReady().then(function () {
     letters = cpRetoucherTags();
     if (!op.root) return [];
@@ -276,14 +277,31 @@ function cpRunArticleSend(op, shoot) {
     var tag = op.stage === 'retouch' && op.letter ? op.letter + '_' : '';
     var to = existing.length ? existing[0].path : folder + '/' + parent + tag + leaf;
     return CPDisk.walkPhotos(from, false, 3).then(function (files) {
-      if (!files.length) throw { conflict: true, message: 'В артикуле нет кадров для отправки' };
-      var items = files.map(function (f) { return { from: f.path, path: to + f.path.slice(from.length), meta: f }; });
-      return cpReplaceStageArticle(items, to, false).then(function () {
-        op.sentFolder = roots.find(function (root) { return to.indexOf(root + '/') === 0; }) || folder;
-        if (op.stage === 'approval') {
-          op.approvalFiles = Object.fromEntries(items.map(function (item) { return [item.from, item.path]; }));
+      return (retouch ? cpRetouchQueueState(shoot) : Promise.resolve(null)).then(function (state) {
+        if (state) {
+          var card = state.cards.find(function (c) { return c.id === op.card; }) || { id: op.card };
+          if (cpArticleIsBrak(op.article) || cpRetouchCardInBrak(card, state.meta)) return { ok: true };
+          var rejected = cpRetouchBrakPids(state.meta);
+          var copies = ((state.meta.articleCopies || {})[op.card] || {});
+          var rejectedPaths = new Set();
+          state.photos.forEach(function (photo) {
+            if (!rejected.has(photo.id)) return;
+            rejectedPaths.add(photo.disk);
+            if (copies[photo.id]) rejectedPaths.add(copies[photo.id]);
+          });
+          var hadFiles = files.length;
+          files = files.filter(function (f) { return !rejectedPaths.has(f.path); });
+          if (hadFiles && !files.length) return { ok: true };
         }
-        return { ok: true };
+        if (!files.length) throw { conflict: true, message: 'В артикуле нет кадров для отправки' };
+        var items = files.map(function (f) { return { from: f.path, path: to + f.path.slice(from.length), meta: f }; });
+        return cpReplaceStageArticle(items, to, false).then(function () {
+          op.sentFolder = roots.find(function (root) { return to.indexOf(root + '/') === 0; }) || folder;
+          if (op.stage === 'approval') {
+            op.approvalFiles = Object.fromEntries(items.map(function (item) { return [item.from, item.path]; }));
+          }
+          return { ok: true };
+        });
       });
     });
   }).catch(function (e) {
@@ -294,12 +312,15 @@ function cpRunArticleSend(op, shoot) {
 CPQ.after['article-send'] = function (op, m, shoot, data) {
   m.status = m.status || {};
   m.cardStatus = m.cardStatus || {};
+  var retouch = op.stage === 'retouch', rejected = retouch && cpRetouchBrakPids(m);
+  if (retouch && (!op.sentFolder || cpRetouchCardInBrak({ id: op.card, cpArticleDir: op.article }, m))) return;
   var stamp = { s: op.stage, by: op.by, ts: new Date().toISOString() };
   m.cardStatus[op.card] = stamp;
   var paths = Object.create(null);
   var photos = data ? data.photos || [] : App.photos;
   photos.forEach(function (photo) { paths[photo.id] = photo.disk; });
   op.pids.forEach(function (id) {
+    if (rejected && rejected.has(id)) return;
     m.status[id] = Object.assign({ card: op.card }, stamp);
     if (op.approvalFiles) {
       var copied = ((m.articleCopies || {})[op.card] || {})[id] || paths[id];

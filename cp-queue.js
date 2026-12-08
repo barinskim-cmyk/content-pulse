@@ -117,7 +117,7 @@ CPQ.after.st = function (op, m) {
   Object.keys(a.map || {}).forEach(function (from) {
     var pid = a.map[from], cur = m.status[pid];
     var cid = (a.cards && a.cards[pid]) || a.card || null;
-    if (cur && cur.s === 'reshoot') return;
+    if ((cur && cur.s === 'reshoot') || (a.s === 'retouch' && cpRetouchCardInBrak(cid && { id: cid }, m))) return;
     m.status[pid] = { s: a.s, by: a.by || cpActor(), ts: now, card: cid || undefined };
     if (a.ap2 && a.ap2[pid]) { m.ap2 = m.ap2 || {}; m.ap2[pid] = a.ap2[pid]; }
     if (cid) cards[cid] = true;
@@ -173,13 +173,40 @@ function cpqTick() {
   });
 }
 
+function cpRetouchQueueState(shoot) {
+  if (CP.shoot && CP.shoot.path === shoot.path && !CP.readOnly) {
+    return Promise.resolve({ meta: cpMeta(), cards: App.cards, photos: App.photos });
+  }
+  return CPDisk.readState(shoot.path).then(function (st) {
+    var data = st.data || {};
+    return { meta: (data.meta || {}).cp || {}, cards: data.cards || [], photos: data.photos || [] };
+  });
+}
+
 /** Выполнить перенос и проверить результат по Диску. -> {ok} | {ok:false, err, stuck} */
 function cpqRun(op, shoot) {
+  if (op.kind === 'copy' && op.after && op.after.s === 'retouch') {
+    return cpRetouchQueueState(shoot).then(function (state) {
+      var a = op.after, rejected = cpRetouchBrakPids(state.meta);
+      var card = state.cards.find(function (c) { return c.id === a.card; }) || (a.card && { id: a.card });
+      var blocked = cpRetouchCardInBrak(card, state.meta);
+      op.items = (op.items || []).filter(function (item) {
+        if (!blocked && !rejected.has((a.map || {})[item.from]) && !cpRetouchSourceInBrak(item.from, shoot)) return true;
+        if (a.map) delete a.map[item.from];
+        return false;
+      });
+      return cpqRunTransfer(op);
+    });
+  }
   if (op.kind === 'article-edit') return cpRunArticleEdit(op, shoot);
   if (op.kind === 'article-save') return cpRunArticleSave(op, shoot);
   if (op.kind === 'article-send') return cpRunArticleSend(op, shoot);
   if (op.kind === 'article-brak') return cpRunArticleBrak(op);
   if (op.kind === 'stage-trash') return cpRunStageTrash(op);
+  return cpqRunTransfer(op);
+}
+
+function cpqRunTransfer(op) {
   /* Пачками: прослойка берёт за вызов не больше 1000 копий и 200 переносов, остальное молча
      отбрасывает. Раньше файл, о котором прослойка не ответила, считался сделанным — большая
      очередь (тысячи кадров на ретушь после сбоя сети) «заканчивалась», не докопировав хвост.

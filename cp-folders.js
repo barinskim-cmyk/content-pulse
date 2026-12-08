@@ -127,9 +127,15 @@ function cpArticleMediaOp(from, to, digest, moving) {
 
 function cpArticleUpdateStages(op, shoot, source) {
   if (!op.stageRoots.length) return Promise.resolve();
-  return cpDictReady().then(function () {
-    var letters = cpRetoucherTags();
+  var retouchState = op.direction === 'add' && op.stageRoots.some(function (stage) { return stage.key === 'retouch'; })
+    ? cpRetouchQueueState(shoot) : Promise.resolve(null);
+  return Promise.all([cpDictReady(), retouchState]).then(function (ready) {
+    var letters = cpRetoucherTags(), state = ready[1];
+    var skipRetouch = state && (cpRetouchBrakPids(state.meta).has(op.pid)
+      || cpRetouchSourceInBrak(source, shoot)
+      || cpRetouchCardInBrak({ id: op.card, cpArticleDir: op.article }, state.meta));
     return op.stageRoots.reduce(function (chain, stage) {
+      if (stage.key === 'retouch' && skipRetouch) return chain;
       return chain.then(function () {
         var find = stage.fixed ? Promise.resolve([{ path: stage.path }]) : cpFindShootIn(stage.path, shoot.name, 3);
         var paths = [];

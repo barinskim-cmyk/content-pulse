@@ -189,6 +189,7 @@ cpDoAction = (function (orig) {
       });
       return;
     }
+    if (status === 'retouch') return orig.apply(self, args);
     var linked = cardId && cbCardById(cardId);
     if (!status && cpWholeLinkedCard(linked, pids) && cpArticleIsBrak(linked.cpArticleDir)) {
       cpQueueArticleBrak(linked, false);
@@ -235,7 +236,7 @@ cpBatchStatus = (function (orig) {
       } finally { CP.checked = checked; }
       return;
     }
-    if (cards.length) {
+    if (cards.length && status !== 'retouch') {
       var was = groups.map(function (g) { return { cardId: g.cardId, pids: g.pids.filter(function (pid) { var s = cpMeta().status[pid]; return s && s.s === 'reshoot'; }) }; });
       var r = orig.apply(self, args);
       was.forEach(function (g) { if (g.pids.length) cpBrakUndo(g.pids, g.cardId); });

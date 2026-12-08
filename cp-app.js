@@ -21,7 +21,7 @@ var CP_SHOW_DL = false;
 
 /* Номер версии: каждая правка — новая версия (tools/release.py, CHANGELOG.md).
    Виден на витрине под названием — по нему понятно, куда откатываться. */
-var CP_VERSION = '2.0.139';
+var CP_VERSION = '2.0.140';
 
 var CP_CONFIG = {
   /* ClientID приложения на oauth.yandex.ru (не секрет). */
@@ -1458,7 +1458,13 @@ function cpDoAction(status, pids, cardId) {
   pids = pids.filter(function (pid) { var p = cbPhotoById(pid); return p && (p.kind || 'photo') !== 'ref'; });
   if (!pids.length) { cbToast('Нет кадров для действия'); return; }
   var card = cardId ? cbCardById(cardId) : null;
-  if ((status === 'retouch' || status === 'approval') && cpWholeLinkedCard(card, pids) && cpEnqueueDraftStage(card, status)) return;
+  var whole = cpWholeLinkedCard(card, pids);
+  if (status === 'retouch') {
+    var eligible = cpRetouchEligible(pids, card, cpMeta());
+    if (!eligible.length) { cbToast('Карточка или кадры в браке. Для отправки сначала снимите брак.'); return; }
+    pids = eligible;
+  }
+  if ((status === 'retouch' || status === 'approval') && whole && cpEnqueueDraftStage(card, status)) return;
   var extra = card ? { card: card.title || card.category || ('карточка ' + (App.cards.indexOf(card) + 1)) } : {};
   if (!status) {
     cpSetStatus(pids, null, cardId);
@@ -1519,6 +1525,8 @@ function cpGoingFrom(s, cardId) {
 /** Статус «на ретуши» кадрам, чьи копии уже в папке ретуши, и их карточке. */
 function cpRetouchMark(pids, cardId, folder) {
   var m0 = cpMeta();
+  pids = cpRetouchEligible(pids, cardId ? cbCardById(cardId) : null, m0);
+  if (!pids.length) return;
   if (cardId && m0.cardStatus[cardId] && m0.cardStatus[cardId].s === 'retouch') {
     cpSetStatus(pids, 'retouch', null);
     pids.forEach(function (pid) { m0.status[pid].card = cardId; });
@@ -1559,16 +1567,60 @@ function cpRetouchRel(p, card, shootPath) {
   return dir && rel.indexOf(dir + '/') !== 0 ? dir + '/' + p.name : rel;
 }
 
+function cpRetouchCardInBrak(card, m) {
+  if (!card) return false;
+  var status = (m.cardStatus || {})[card.id];
+  return (status && status.s === 'reshoot') || cpArticleIsBrak(card.cpArticleDir)
+    || Object.values(m.q || {}).some(function (op) {
+      return (op.kind === 'article-brak' && op.archive && op.card === card.id)
+        || (op.after && op.after.type === 'brak-st' && Object.values(op.after.cards || {}).indexOf(card.id) !== -1);
+    });
+}
+
+function cpRetouchBrakPids(m) {
+  var ids = new Set(Object.keys(m.status || {}).filter(function (pid) { return m.status[pid].s === 'reshoot'; }));
+  Object.values(m.q || {}).forEach(function (op) {
+    if (op.after && op.after.type === 'brak-st') {
+      Object.values(op.after.map || {}).forEach(function (entry) { ids.add(entry[0]); });
+    }
+  });
+  return ids;
+}
+
+function cpRetouchSourceInBrak(path, shoot) {
+  var root = shoot.path.replace(/\/+$/, '') + '/';
+  var article = path && path.indexOf(root) === 0 && cpSourceArticle(path.slice(root.length));
+  return !!(article && cpArticleIsBrak(article.dir));
+}
+
+function cpRetouchEligible(pids, card, m, rejected) {
+  if (cpRetouchCardInBrak(card, m)) return [];
+  rejected = rejected || cpRetouchBrakPids(m);
+  return pids.filter(function (pid) {
+    if (rejected.has(pid)) return false;
+    var photo = cbPhotoById(pid);
+    if (!photo || !photo.disk) return true;
+    if (cpRetouchSourceInBrak(photo.disk, CP.shoot)) return false;
+    if (card) return true;
+    var status = (m.status || {})[pid];
+    var owner = (status && status.card && cbCardById(status.card)) || cpRetouchOwner(photo);
+    return !cpRetouchCardInBrak(owner, m);
+  });
+}
+
 /* Отправляем в папку каждой выбранной карточки. Один кадр может входить
    в два артикула одного образа, поэтому результат считаем по месту назначения. */
 function cpRetouchCopy(pids, card, label, after) {
   var shoot = CP.shoot, folder = '', items = null;
   var groups = (after && after.groups) || [{ card: card, pids: pids || [] }];
+  var m = cpMeta(), rejected = cpRetouchBrakPids(m);
   var plan = groups.map(function (group) {
-    var photos = Array.from(new Set(group.pids)).map(cbPhotoById).filter(function (p) { return p && p.disk && !p.missing; });
     var owner = group.card;
+    var photos = Array.from(new Set(cpRetouchEligible(group.pids, owner, m, rejected))).map(cbPhotoById)
+      .filter(function (p) { return p && p.disk && !p.missing; });
     var selected = new Set(photos.map(function (p) { return p.id; }));
-    var full = owner && owner.cpArticleDir && cpCardPids(owner).every(function (pid) { return selected.has(pid); });
+    var full = owner && owner.cpArticleDir && cpRetouchEligible(cpCardPids(owner), owner, m, rejected)
+      .every(function (pid) { return selected.has(pid); });
     return { card: owner, photos: photos, full: full };
   });
   var count = plan.reduce(function (n, group) { return n + group.photos.length; }, 0);

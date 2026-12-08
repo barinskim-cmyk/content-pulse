@@ -211,12 +211,20 @@ function cpBatchStatus(status) {
   if (!cards.length) return;
   if ((status === 'retouch' || status === 'approval') && typeof cpCatStageMissing === 'function'
     && cpCatStageMissing(status === 'retouch' ? 'retouch' : 'approve')) return;
+  var m = cpMeta();
+  var pidsOf = function (c) { return cpCardPids(c).filter(function (pid) { var p = cbPhotoById(pid); return p && (p.kind || 'photo') !== 'ref'; }); };
+  var rejected = status === 'retouch' ? cpRetouchBrakPids(m) : null;
+  if (status === 'retouch') {
+    cards = cards.filter(function (card) {
+      var pids = pidsOf(card);
+      return pids.length ? cpRetouchEligible(pids, card, m, rejected).length : !cpRetouchCardInBrak(card, m);
+    });
+    if (!cards.length) { cbToast('Карточки и кадры в браке пропущены'); return; }
+  }
   if (status === 'retouch' || status === 'approval') {
     cards = cards.filter(function (card) { return !cpEnqueueDraftStage(card, status); });
     if (!cards.length) return;
   }
-  var m = cpMeta();
-  var pidsOf = function (c) { return cpCardPids(c).filter(function (pid) { var p = cbPhotoById(pid); return p && (p.kind || 'photo') !== 'ref'; }); };
   /* согласование в каталоге: копия в 02 -> статус (cp-review.js) */
   if (status === 'approval' && typeof cpApprovalSend === 'function' && cpApproveRoot()) {
     cpApprovalSend(cards.map(function (c) { return { cardId: c.id, pids: pidsOf(c) }; }), { batch: cards.length });
@@ -240,7 +248,7 @@ function cpBatchStatus(status) {
      файлы на месте. Карточку артикула отправляем целиком, включая повторную отправку. */
   var plan = [], same = [], names = [];
   cards.forEach(function (c) {
-    var pids = pidsOf(c), cst = m.cardStatus[c.id];
+    var pids = cpRetouchEligible(pidsOf(c), c, m, rejected), cst = m.cardStatus[c.id];
     var notYet = c.cpArticleDir ? pids : pids.filter(function (pid) { return !(m.status[pid] && m.status[pid].s === 'retouch'); });
     var going = cpGoingFrom('retouch', c.id);
     var fresh = notYet.filter(function (pid) { var p = cbPhotoById(pid); return !(p && p.disk && going[p.disk]); });
