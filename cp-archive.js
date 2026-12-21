@@ -13,7 +13,7 @@
      карточки, статусы, брак с видом и комментарием) едет вместе с ней.
      Перенос — через проверку по Диску; не прошёл — в очередь переносов.
      Для незавершённой съёмки перенос недоступен. Копии в ретуши
-     переезжают в 03/Готово только по отдельной команде после сверки с сайтом.
+     отправляются в Корзину отдельным действием.
    - Фильтр «00_АРХИВ» — последним в строке: при запуске не читается,
      список грузится по клику. Под каждой съёмкой — сколько на сайте и в
      браке. Брак всех съёмок — в 00_АРХИВ/_БРАК (cp-brak.js) и в брак.csv.
@@ -51,15 +51,12 @@ function cpArchAssess(data, codes, site, rejected) {
     var state = status === 'reshoot' ? 'brak' : last && last.status === 'rework' ? 'rework' : delivered[card.id] ? 'site' : 'open';
     ids.forEach(function (id) { (units[id] = units[id] || []).push(state); });
   });
-  var result = { n: Object.keys(units).length, site: 0, brak: 0, rest: 0, busy: !!Object.keys(m.q || {}).length, codes: [], expected: [] };
+  var result = { n: Object.keys(units).length, site: 0, brak: 0, rest: 0, busy: !!Object.keys(m.q || {}).length, codes: [] };
   Object.keys(units).forEach(function (id) {
     var statuses = units[id], code = id.indexOf('art:') === 0 ? id.slice(4) : '';
     if (code) result.codes.push(code);
-    var rework = statuses.indexOf('rework') !== -1;
-    var brak = !rework && ((code && Object.hasOwn(rejected, code)) || (statuses.length && statuses.every(function (st) { return st === 'brak'; })));
-    if (code && !brak) result.expected.push(code);
-    if (rework) result.rest++;
-    else if (brak) result.brak++;
+    if (statuses.indexOf('rework') !== -1) result.rest++;
+    else if ((code && Object.hasOwn(rejected, code)) || (statuses.length && statuses.every(function (st) { return st === 'brak'; }))) result.brak++;
     else if ((code && Object.hasOwn(site, code)) || (!code && statuses[0] === 'site')) result.site++;
     else result.rest++;
   });
@@ -69,10 +66,10 @@ function cpArchAssess(data, codes, site, rejected) {
 function cpArchIsComplete(c) { return !!(c && c.n > 0 && c.rest === 0 && !c.busy); }
 function cpArchReady(d) { return !!(d && cpArchIsComplete(d.cpArchCheck)); }
 
-function cpArchVerify(d, fresh, checkedSite) {
+function cpArchVerify(d, fresh) {
   var low = d.name.toLowerCase(), archive = CP.archive;
   var site = CP.stageArtsFor === archive ? ((CP.stageArts.site || {})[low] || {}) : {};
-  var root = cpArchRoot() ? cpBrakRoot(d.name) : '';
+  var root = cpBrakRoot(d.name);
   var archivedBrak = d.path.indexOf(cpArchRoot() + '/') === 0 ? d.path + '/Брак' : '';
   var missing = function (e) { if (e && e.status === 404) return []; throw e; };
   var read = function (path) { return CPDisk.walkPhotos(path, false, 2, true, fresh ? undefined : 3).then(function (files) { return { path: path, files: files }; }); };
@@ -81,11 +78,11 @@ function cpArchVerify(d, fresh, checkedSite) {
     CPDisk.bg(fresh ? undefined : 3, function () { return CPDisk.readState(d.path); }),
     cpDictReady(),
     Promise.all([root, archivedBrak].filter(Boolean).map(function (p) { return read(p).catch(missing); })),
-    fresh && !checkedSite ? cpPool(cpArchStagePaths('site', d.name), 2, read) : []
+    fresh ? cpPool(cpArchStagePaths('site', d.name), 2, read) : []
   ]).then(function (r) {
     var type = cpShootType(d.name), letters = cpRetoucherTags();
     var rejected = cpMirrorArts(r[3].filter(function (x) { return x.path; }), letters, type);
-    if (fresh) site = checkedSite || cpMirrorArts(r[4], letters, type);
+    if (fresh) site = cpMirrorArts(r[4], letters, type);
     var files = r[0];
     if (archivedBrak) {
       var fromSource = function (p) { return !/^(Брак|Готово)\//.test(p.slice(d.path.length + 1)); };
@@ -107,25 +104,20 @@ function cpArchVerify(d, fresh, checkedSite) {
 /* Сводка отбирает кандидатов. Статус «Можно в архив» появляется после проверки состава. */
 function cpArchCheckCandidates() {
   var root = cpArchRoot(), archive = CP.archive;
-  var brakDirs = root ? cpListDirs(root + '/_БРАК', 3).catch(function () { return []; }) : Promise.resolve([]);
-  return brakDirs.then(function (dirs) {
+  if (!root) return;
+  return cpListDirs(root + '/_БРАК', 3).catch(function () { return []; }).then(function (dirs) {
     if (CP.archive !== archive) return;
     var rejected = Object.create(null);
     dirs.forEach(function (d) { rejected[d.name.toLowerCase()] = d.modified || 'есть'; });
     var todo = [];
     (CP.shoots || []).forEach(function (d) {
       var low = d.name.toLowerCase(), c = cpArchCount(d), site = ((CP.stageArts.site || {})[low] || {});
-      var rt = Object.keys((CP.stageArts.retouch || {})[low] || {});
-      /* Если в 03 осталась только часть съёмки, уточняем состав по исходникам.
-         Запрашиваем его также перед показом кнопки для готовой папки. */
-      var checkRetouch = cpCatalog() && rt.length && Object.keys(site).length &&
-        (rt.every(function (code) { return Object.hasOwn(site, code); }) || (c && c.n - c.brak > rt.length));
-      if (!checkRetouch && !rejected[low] && (!root || !c || !c.n || Math.max(c.site, Object.keys(site).length) + c.brak < c.n)) {
+      if (!rejected[low] && (!c || !c.n || Math.max(c.site, Object.keys(site).length) + c.brak < c.n)) {
         delete d.cpArchCheck;
         delete d.cpArchStamp;
         return;
       }
-      var stamp = JSON.stringify([d.modified, c, rt.sort(), Object.keys(site).sort(), rejected[low]]);
+      var stamp = JSON.stringify([d.modified, c, Object.keys(site).sort(), rejected[low]]);
       if (d.cpArchStamp === stamp) return;
       d.cpArchStamp = stamp;
       delete d.cpArchCheck;
@@ -179,17 +171,6 @@ cpRenderShoots = (function (orig) {
     if (chip) chip.textContent = CP.archShoots && CP.archRoot === cpArchRoot() ? CP.archShoots.length : '';
     if (!list) return r;
     if (CP.stageFilter !== 'archive') {
-      if (CP.stageFilter === 'retouch') {
-        Array.prototype.forEach.call(list.querySelectorAll('.cp-shoot'), function (b) {
-          var button = cpRetouchArchiveButton(b.dataset.name);
-          if (!button) return;
-          var row = document.createElement('div');
-          row.className = 'cp-rt-ready';
-          b.replaceWith(row);
-          row.appendChild(b);
-          row.insertAdjacentHTML('beforeend', button);
-        });
-      }
       /* исходники: подсказать, какие съёмки готовы к архиву */
       if (!CP.stageFilter && cpArchRoot()) {
         var byPath = {};
@@ -226,14 +207,14 @@ cpRenderPanel = (function (orig) {
     var r = orig.apply(this, arguments);
     var sel = CP.sel, root = cpArchRoot();
     var acts = document.querySelector('#cpPanel .cp-panel-actions');
-    if (!sel || !acts || (CP.stageFilter && CP.stageFilter !== 'archive' && CP.stageFilter !== 'retouch')) return r;
-    var archived = root && sel.path.indexOf(root + '/') === 0;
+    if (!sel || !root || !acts || (CP.stageFilter && CP.stageFilter !== 'archive' && CP.stageFilter !== 'retouch')) return r;
+    var archived = sel.path.indexOf(root + '/') === 0;
     var d = (archived ? CP.archShoots || [] : CP.shoots || []).filter(function (x) { return x.path === sel.path; })[0];
-    if (root && !CP.stageFilter && !archived && cpArchReady(d)) {
+    if (!CP.stageFilter && !archived && cpArchReady(d)) {
       acts.insertAdjacentHTML('beforeend', '<button data-cp-arch-go class="cp-arch-btn-ready">В архив</button>');
     }
-    if (!sel.loading && (CP.stageFilter === 'retouch' || archived || cpArchReady(d))) {
-      acts.insertAdjacentHTML('beforeend', cpRetouchArchiveButton(sel.name));
+    if ((archived || cpArchReady(d)) && !sel.loading && cpArchStagePaths('retouch', sel.name).length) {
+      acts.insertAdjacentHTML('beforeend', '<button data-cp-rt-clean>Убрать из ретуши</button>');
     }
     return r;
   };
@@ -246,110 +227,37 @@ document.addEventListener('click', function (e) {
   cpArchiveShoot(CP.sel);
 });
 
-/* В отличие от архива исходников, в 03 переносится только одна проверенная
-   папка. Нет фоновой операции, автоочистки, очереди или замены существующей папки. */
-var _cpArchivingRetouch = false;
-
-function cpRetouchArchiveButton(name) {
-  var progress = cpRetouchProgress(name), paths = cpArchStagePaths('retouch', name);
-  if (!progress || !progress.complete || paths.length !== 1) return '';
-  return '<button type="button" class="cp-arch-btn-ready" data-cp-rt-clean="' + cbEsc(name) +
-    '" data-rt-from="' + cbEsc(paths[0]) + '" title="Проверить файлы на сайте и перенести только папку ретуши в ' +
-    cbEsc(cpStageLabel('retouch')) + '/Готово">' +
-    (CP.stageFilter === 'retouch' ? 'Можно отправить в архив' : 'Ретушь → Готово') + '</button>';
-}
-
 document.addEventListener('click', function (e) {
-  var button = e.target.closest && e.target.closest('[data-cp-rt-clean]');
-  if (!button || _cpArchivingRetouch) return;
+  if (!e.target.closest || !e.target.closest('[data-cp-rt-clean]') || !CP.sel) return;
   e.preventDefault();
-  cpArchiveRetouch(button.getAttribute('data-cp-rt-clean'), button.dataset.rtFrom);
-});
-
-async function cpArchiveRetouch(name, from) {
-  var archive = CP.archive, settings = Object.assign({}, CP.settings), root = settings.retouch;
-  settings.siteMore = (settings.siteMore || []).slice();
-  var low = name.toLowerCase(), progress = cpRetouchProgress(name);
-  if (_cpArchivingRetouch || !root || !progress || !progress.complete || !from || !from.startsWith(root + '/')) return;
-  var paths = cpArchStagePaths('site', name).slice(), roots = [settings.site].concat(settings.siteMore || []);
-  var source = (CP.shoots || []).find(function (d) { return d.name.toLowerCase() === low; });
-  var busy = function () {
-    return cpArchBusy({ path: from }) || (source && cpArchBusy(source)) ||
-      (CP.sel && CP.sel.name === name && cpArchBusy(CP.sel)) ||
-      (CP.shoot && CP.shoot.name === name && (App.dirty || CP.saving || cpArchBusy(CP.shoot)));
-  };
-  function unchanged() {
-    var now = CP.settings || {}, current = cpArchStagePaths('retouch', name);
-    return CP.archive === archive && root === now.retouch && settings.site === now.site &&
-      JSON.stringify(settings.siteMore || []) === JSON.stringify(now.siteMore || []) &&
-      current.length === 1 && current[0] === from && !busy();
-  }
-  if (!unchanged()) { cbToast('Дождитесь окончания операций со съёмкой и повторите.'); return; }
-  if (!paths.length || !paths.every(function (path) {
-    return roots.some(function (r) { return path.startsWith(r + '/'); }) && cpStageShootName(cpFolderBase(path)).toLowerCase() === low;
-  })) { cbToast('Обновите список папок и повторите проверку.'); return; }
-  _cpArchivingRetouch = true;
-  cbBusyShow('Сверяю артикулы ретуши с файлами на сайте…', 0.2);
-  try {
-    await cpDictReady();
-    var type = cpShootType(name), letters = cpRetoucherTags(), confirmed = {};
-    var results = await cpPool(paths, 2, function (p) { return cpStageInventory(p, 'site', type, letters, true); });
-    results.forEach(function (r) { Object.assign(confirmed, r.codes); });
-    if (!unchanged()) return;
-    /* Если сайт изменился, показываем результат живой проверки даже при отмене. */
-    CP.stageArts.site[low] = confirmed;
-    if (source) {
-      var check = await cpArchVerify(source, true, confirmed);
-      source.cpArchCheck = check;
-      if (check.busy || check.rest) { cpSiteOldReset(); cbToast('Съёмка ещё не сдана целиком. Папка осталась в ретуши.'); return; }
-    }
-    var stage = await cpReadStage('retouch', archive, settings);
-    if (stage[1] === 'fail') throw stage[2];
-    var current = (stage[2] || {})[low] || [];
-    if (!unchanged() || current.length !== 1 || current[0] !== from || cpStageShootName(cpFolderBase(from)).toLowerCase() !== low) {
-      cbToast('Список папок изменился. Обновите витрину.'); return;
-    }
-    var rt = await cpStageInventory(from, 'retouch', type, letters, true);
-    var codes = Object.keys(rt.codes);
-    if (!unchanged()) return;
-    if (!codes.length || rt.unknown || !codes.every(function (c) { return Object.hasOwn(confirmed, c); }) ||
-        !progress.retouchCodes.every(function (c) { return Object.hasOwn(rt.codes, c); })) {
-      cpSiteOldReset();
-      CP.stageArts.retouch[low] = rt.codes;
-      (CP.stageIssues.retouch = CP.stageIssues.retouch || {})[low] = rt.unknown ? 'unknown' : '';
-      cbToast('Не все артикулы подтверждены на сайте. Папка осталась в ретуши.');
-      return;
-    }
-    var folders = (await CPDisk.listDir(root)).filter(function (x) { return x.type === 'dir' && CPDisk.isReadyFolder(x.name); });
-    if (folders.length > 1) { cbToast('В ретуши несколько папок «Готово». Перенос отменён.'); return; }
-    var to = (folders.length ? folders[0].path : root + '/Готово') + '/' + cpFolderBase(from);
-    if (!unchanged() || !to.startsWith(root + '/') || !CPDisk.isReadyFolder(cpFolderBase(cpParentDir(to)))) return;
-    cbBusyShow('Переношу папку ретуши в «Готово»…', 0.7);
-    var response = await CPDisk.proxyMove([{ from: from, path: to }]);
-    var status = response && response.results && response.results[0];
-    if (status && status.status === 'exists') { cbToast('В «Готово» уже есть одноимённая папка. Замены не было.'); return; }
-    if (!status || (status.status !== 'done' && status.error !== 'timeout')) throw new Error(status && status.error || 'Диск не подтвердил перенос.');
-    var moved = await Promise.all([cpWaitThere(to, 18), cpWaitGone(from, 18)]);
-    if (!moved[0] || !moved[1]) throw new Error('Перенос пока не подтверждён. Обновите витрину.');
-    if (CP.archive !== archive || CP.settings.retouch !== root) return;
-    if (CP.shoot && CP.shoot.path === from) cpCloseShoot();
-    if (CP.sel && CP.sel.name === name && CP.stageFilter === 'retouch') CP.sel = null;
-    delete (CP.stageRecent.retouch || {})[low];
-    delete (CP.stagePresence.retouch || {})[low];
-    delete (CP.stagePaths.retouch || {})[low];
-    delete (CP.stageArts.retouch || {})[low];
-    delete ((CP.stageDirs || {}).retouch || {})[low];
-    await cpScanRetouch(archive, settings);
-    cbToast('Папка ретуши перенесена в «Готово»');
-  } catch (e) {
-    if (CP.archive === archive) (CP.stageIssues.retouch = CP.stageIssues.retouch || {})[low] = 'failed';
-    cpHandleError(e, 'Перенос в «Готово»');
-  } finally {
-    _cpArchivingRetouch = false;
+  var sel = CP.sel, root = (CP.settings || {}).retouch, archive = CP.archive;
+  if (!root || cpArchBusy(sel)) return;
+  cbBusyShow('Проверяю, что съёмка закрыта…', 0.2);
+  Promise.all([cpArchVerify(sel, true), cpScanRetouch(archive, CP.settings)]).then(function (r) {
     cbBusyHide();
-    if (CP.archive === archive) { cpRenderShoots(); cpRenderPanel(); }
-  }
-}
+    if (CP.sel !== sel || CP.archive !== archive) return;
+    if (!cpArchIsComplete(r[0])) { cbToast('Убрать из ретуши можно после сдачи всех артикулов на сайт или в брак.'); return; }
+    if ((CP.stageFailed || []).indexOf('retouch') !== -1) return;
+    var paths = cpArchStagePaths('retouch', sel.name).filter(function (path) { return path.indexOf(root + '/') === 0; });
+    if (!paths.length) { cbToast('Папка съёмки в ретуши не найдена.'); return; }
+    return cpPool(paths, 2, function (path) {
+      return CPDisk.walkPhotos(path, false, 2, true).then(function (files) { return { path: path, files: files }; });
+    }).then(function (folders) {
+      if (CP.sel !== sel || CP.archive !== archive || (CP.settings || {}).retouch !== root) return;
+      var codes = cpMirrorArts(folders, cpRetoucherTags(), cpShootType(sel.name));
+      var extra = Object.keys(codes).filter(function (code) { return r[0].codes.indexOf(code) === -1; });
+      if (extra.length) { cbToast('В ретуши есть артикулы вне этой съёмки: ' + extra.join(', ') + '. Проверьте папку на Диске.'); return; }
+      if (!window.confirm('Убрать копии съёмки «' + sel.name + '» из ретуши в Корзину Диска?\n\n' + paths.map(CPDisk.showPath).join('\n'))) return;
+      cbBusyShow('Убираю копии из ретуши…', 0.5);
+      return CPDisk.trash(paths).then(function (res) {
+        cbBusyHide();
+        var bad = res.filter(function (x) { return x.status === 'failed'; });
+        cbToast(bad.length ? 'Не удалось убрать папок из ретуши: ' + bad.length : 'Съёмка убрана из ретуши');
+        return cpScanRetouch(archive, CP.settings).then(function () { if (CP.sel === sel) cpRenderPanel(); });
+      });
+    });
+  }).catch(function (e) { cbBusyHide(); cpHandleError(e, 'Убрать из ретуши'); });
+});
 
 /** Есть ли у съёмки незавершённые переносы (в этом браузере или в её отборе). */
 function cpArchBusy(sel) {
@@ -359,7 +267,7 @@ function cpArchBusy(sel) {
 }
 
 /* Исходники переезжают в архив. Готовое копируется с сайта, брак
-   переносится внутрь съёмки. Архивация ретуши запускается отдельной кнопкой. */
+   переносится внутрь съёмки. Очистка ретуши запускается отдельной кнопкой. */
 
 /** Где лежит съёмка на этапе (по последней сверке витрины): [пути]. */
 function cpArchStagePaths(key, name) {
@@ -641,9 +549,6 @@ function cpArchFinish(sel) {
 
 (function cpArchCss() {
   var st = document.createElement('style');
-  st.textContent = '.cp-rt-ready{display:flex;flex-direction:column;min-width:0}.cp-rt-ready .cp-shoot{flex:1}'
-    + '.cp-rt-ready .cp-arch-btn-ready{font:inherit;font-size:13px;font-weight:600;cursor:pointer;border:1px solid #63936a;color:#cfe5d2;background:#203625;border-radius:4px;padding:8px;margin-top:3px}'
-    + '.cp-rt-ready .cp-arch-btn-ready:hover{background:#304c37}'
-    + '.cp-arch-ready{color:#9fc2a3}.cp-arch-brak{color:#f2b8a0}.cp-panel-actions .cp-arch-btn-ready{border-color:#9fc2a3;color:#cfe5d2}';
+  st.textContent = '.cp-arch-ready{color:#9fc2a3}.cp-arch-brak{color:#f2b8a0}.cp-panel-actions .cp-arch-btn-ready{border-color:#9fc2a3;color:#cfe5d2}';
   document.head.appendChild(st);
 })();

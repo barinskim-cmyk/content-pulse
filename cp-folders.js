@@ -565,7 +565,7 @@ function cpShowShootStage(key, refresh, opening, quiet) {
     var view = document.getElementById('cpShootStageView');
     view.hidden = key === 'source';
     cpRenderShootStageTabs();
-    if (key === 'source') { view.replaceChildren(); cbRenderOutline(); }
+    if (key === 'source') { view.replaceChildren(); cpShowSourceSelection(); }
     else cpRenderShootStage();
   }
   function stillHere() { return CP_SHOOT_VIEW === (quiet ? previous : mode) && CP.shoot === shoot; }
@@ -1128,6 +1128,13 @@ CPQ.after['stage-trash'] = function (op, m) {
 };
 CPQ.redraw['stage-trash'] = true;
 
+/* После просмотра этапа возвращаем доступ к кадрам и карточкам отбора. */
+function cpShowSourceSelection() {
+  cbSwitchTab('cards');
+  cbTraySwitch('photo');
+  if (document.body.classList.contains('cb-tray-off')) document.getElementById('cbStripTray').click();
+}
+
 function cpResetShootStage() {
   cpDisposeShootStage();
   CP_SHOOT_VIEW = { key: 'source', chosen: '' };
@@ -1142,6 +1149,7 @@ function cpResetShootStage() {
 CP.openedHooks.push(function (path, stage) {
   cpResetShootStage();
   var shoot = CP.shoot;
+  if (!stage && cpCatalog() && !shoot.retouchOnly) cpShowSourceSelection();
   function showRequestedStage() {
     if (CP.shoot !== shoot) return;
     cpRenderShootStageTabs();

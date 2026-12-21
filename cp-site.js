@@ -21,7 +21,7 @@
 CP.siteSub = '';
 if (CP.siteSub !== 'new' && CP.siteSub !== 'recent') CP.siteSub = '';
 CP.siteRecentDays = 7;
-CP.siteScanMax = 4;         /* быстрый просмотр последних дат, плюс все даты за неделю */
+CP.siteScanMax = 30;        /* сразу читаем столько свежих дат; старые — когда их открыли */
 CP.siteDates = null;        /* [{path, name, date}] */
 CP.siteDatesAt = 0;
 CP.siteScan = {};           /* путь даты -> {at, files, dirs, props, error} */
@@ -49,67 +49,45 @@ function cpSiteRecentFrom() {
 
 /* ---------- чтение «Сайта» ---------- */
 
-var _cpSiteBusy = false, _cpSiteReading = new Map();
-
-function cpSiteEager(d, i) {
-  return i < CP.siteScanMax || (d.date && d.date >= cpSiteRecentFrom());
-}
-function cpSiteScanMore(all) {
-  var dates = CP.siteDates, scans = CP.siteScan;
-  if (!dates || _cpSiteBusy) return Promise.resolve();
-  var need = dates.filter(function (d, i) { return !scans[d.path] && (all || cpSiteEager(d, i)); });
-  if (!need.length) return Promise.resolve();
-  _cpSiteBusy = true;
-  return cpPool(need, 2, function (d) {
-    if (scans !== CP.siteScan || scans[d.path]) return Promise.resolve();
-    return cpSiteScanDate(d.path, true).then(cpSiteRerender);
-  }).finally(function () { _cpSiteBusy = false; cpSiteRerender(); });
-}
-
+var _cpSiteBusy = false;
 /** Список дат и (в фоне) содержимое свежих. */
 function cpSiteRefresh(force) {
   var root = cpSiteRootPath();
   if (!root || _cpSiteBusy) return Promise.resolve();
   if (CP.siteDatesRoot !== root) { CP.siteDates = null; CP.siteScan = {}; CP.siteDatesAt = 0; }
-  var all = force || CP.siteSub === 'new' || !!document.getElementById('cpShelfSearch').value.trim();
-  if (!force && CP.siteDates && Date.now() - CP.siteDatesAt < 40000) return cpSiteScanMore(all);
+  if (!force && CP.siteDates && Date.now() - CP.siteDatesAt < 40000) return Promise.resolve();
   _cpSiteBusy = true;
-  return cpListDirs(root, undefined, true).then(function (ds) {
-    if (root !== cpSiteRootPath()) return;
+  return cpListDirs(root).then(function (ds) {
     CP.siteDatesRoot = root;
     CP.siteDates = ds.filter(function (d) { return d.name.charAt(0) !== '_' && !CPDisk.isReadyFolder(d.name); }).map(function (d) {
       return { path: d.path, name: d.name, date: cpSiteDateName(d.name) };
-    }).sort(function (a, b) { if (!!a.date !== !!b.date) return a.date ? -1 : 1; var x = a.date || a.name, y = b.date || b.name; return x < y ? 1 : x > y ? -1 : 0; });
+    }).sort(function (a, b) { var x = a.date || a.name, y = b.date || b.name; return x < y ? 1 : x > y ? -1 : 0; });
     CP.siteDatesAt = Date.now();
     cpSiteRerender();
-    /* Полный обход нужен при поиске, по «Не скачано» и «Обновить».
-       Пересчитываем свежие даты раз в 40 с, остальные читаем по требованию. */
-    CP.siteDates.forEach(function (d) {
-      var sc = CP.siteScan[d.path];
-      if (sc && (force || (Date.now() - sc.at > 40000 && (sc.error || d.date && d.date >= cpSiteRecentFrom())))) delete CP.siteScan[d.path];
+    /* Маша, 10.11.2026: «читать 7 дней на витрине». Сами (раз в 40 с) перечитываются только даты
+       за последние CP.siteRecentDays дней — «Сайт» копится навсегда, и опрос рос вместе с ним.
+       Даты старше (до CP.siteScanMax самых свежих) читаются один раз за сессию — чтобы «Не скачано»
+       оставалось верным; перечитать их — «Обновить» или открыть дату. */
+    var from = cpSiteRecentFrom();
+    var need = CP.siteDates.filter(function (d, i) {
+      var sc = CP.siteScan[d.path], recent = !!d.date && d.date >= from;
+      if (force) return recent || i < CP.siteScanMax;
+      if (recent) return !sc || Date.now() - sc.at > 40000;
+      return i < CP.siteScanMax && !sc;
     });
-    _cpSiteBusy = false;
-    return cpSiteScanMore(all);
+    return cpPool(need, 2, function (d) { return cpSiteScanDate(d.path).then(cpSiteRerender); });
   }).catch(function (e) {
-    if (CP.stageFilter === 'site' && root === cpSiteRootPath() && !CP.siteDates) {
-      document.getElementById('cpShelfList').innerHTML = '<div class="cp-empty">Не удалось прочитать список дат. Нажмите «Обновить».</div>';
-    }
     if (window.console) console.warn('[CP] «Сайт» не прочитался', e && (e.body || e.message || e));
-  }).finally(function () { _cpSiteBusy = false; });
+  }).then(function () { _cpSiteBusy = false; });
 }
 
 /** Содержимое одной даты: все файлы, папки и их метки. */
-function cpSiteScanDate(path, background) {
-  var scans = CP.siteScan, active = _cpSiteReading.get(path);
-  if (active && active.scans === scans) return active.promise;
-  var task = { scans: scans };
-  _cpSiteReading.set(path, task);
-  task.promise = CPDisk.walkPhotos(path, false, 4, true, background ? 3 : undefined).then(function (files) {
-    scans[path] = { at: Date.now(), files: files.filter(function (f) { return f.name !== CPDisk.STATE_FILE; }), dirs: files.dirs || [], props: files.dirProps || {} };
+function cpSiteScanDate(path) {
+  return CPDisk.walkPhotos(path, false, 4, true).then(function (files) {
+    CP.siteScan[path] = { at: Date.now(), files: files.filter(function (f) { return f.name !== CPDisk.STATE_FILE; }), dirs: files.dirs || [], props: files.dirProps || {} };
   }, function (e) {
-    scans[path] = { at: Date.now(), files: [], dirs: [], props: {}, error: e };
-  }).finally(function () { if (_cpSiteReading.get(path) === task) _cpSiteReading.delete(path); });
-  return task.promise;
+    CP.siteScan[path] = { at: Date.now(), files: [], dirs: [], props: {}, error: e };
+  });
 }
 
 var _cpSiteRerender = null;
@@ -125,42 +103,22 @@ function cpSiteRerender() {
 function cpSiteSummary(datePath) {
   var sc = CP.siteScan[datePath];
   if (!sc) return null;
-  var paths = (CP.stagePaths || {}).site;
-  if (sc.summary && sc.known === paths) return sc.summary;
-  sc.known = paths;
-  var units = {}, shoots = Object.create(null), articles = new Set(), letters = cpRetoucherTags();
+  var units = {}, shoots = {};
   sc.files.forEach(function (f) {
     var dir = cpParentDir(f.path);
     var u = units[dir] || (units[dir] = { path: dir, files: [], bytes: 0 });
     u.files.push(f);
     u.bytes += f.size || 0;
+    var rel = dir.length > datePath.length ? dir.slice(datePath.length + 1) : '';
+    if (rel) shoots[rel.split('/')[0]] = true;
   });
   var list = Object.keys(units).sort().map(function (k) {
     var u = units[k], pr = cpSiteMarkOf(sc, datePath, u.path);
     u.dl = pr.cp_dl || ''; u.by = pr.cp_dl_by || '';
-    var parts = k.slice(datePath.length + 1).split('/');
-    var index = parts.findIndex(function (part) {
-      var bare = cpStageShootName(part);
-      return /^\d{4}-\d{2}-\d{2}_./.test(bare) || paths && Object.hasOwn(paths, bare.toLowerCase());
-    });
-    if (index < 0) index = 0;
-    var below = parts.slice(index + 1);
-    u.shoot = cpStageShootName(parts.splice(index, 1)[0]);
-    u.rel = parts.join('/');
-    if (u.shoot) shoots[u.shoot] = true;
-    /* Скачивание отмечено по папкам, в одной такой папке бывает несколько кодов. */
-    var type = cpShootType(u.shoot);
-    var folderCode = '';
-    below.some(function (part) { folderCode = cpStageArticle(type, part, letters).code; return !!folderCode; });
-    u.files.forEach(function (file) {
-      if (!cpStageMedia(file)) return;
-      var code = folderCode || cpStageArticle(type, file.name, letters).code;
-      if (code) articles.add(u.shoot.toLowerCase() + '/' + code);
-    });
     return u;
   });
-  return sc.summary = {
-    units: list, articles: articles.size, shoots: Object.keys(shoots).sort(),
+  return {
+    units: list, shoots: Object.keys(shoots).sort(),
     nNew: list.filter(function (u) { return !u.dl; }).length,
     files: sc.files.length, bytes: list.reduce(function (a, u) { return a + u.bytes; }, 0),
     last: list.reduce(function (a, u) { return u.dl && (!a || u.dl > a.dl) ? u : a; }, null)
@@ -183,7 +141,8 @@ function cpSiteMatch(d, sub, q, i) {
     var hay = (d.name + ' ' + cpSiteFmt(d.date) + ' ' + (sum ? sum.shoots.join(' ') : '')).toLowerCase();
     if (hay.indexOf(q) === -1) return false;
   }
-  if (sub === 'new') return !sum || CP.siteScan[d.path].error || sum.nNew > 0;
+  /* не прочитана: свежая — показываем, пока читается; старая (дальше CP.siteScanMax) — пока не открыли, не знаем */
+  if (sub === 'new') return sum ? sum.nNew > 0 : i < CP.siteScanMax;
   if (sub === 'recent') return !!d.date && d.date >= cpSiteRecentFrom();
   return true;
 }
@@ -198,7 +157,7 @@ cpRenderShoots = (function (orig) {
     var tab = document.querySelector('#cpStages [data-cp-stage="site"] small');
     if (tab && CP.siteDates && CP.siteDatesRoot === cpSiteRootPath()) tab.textContent = CP.siteDates.length;
     if (!list || CP.stageFilter !== 'site' || !cpSiteRootPath()) return r;
-    if (!CP.siteDates || CP.siteDatesRoot !== cpSiteRootPath()) {
+    if (!CP.siteDates) {
       list.innerHTML = '<div class="cp-empty">Читаю папку ' + cbEsc(cpStageLabel('site')) + '…</div>';
       cpSiteRefresh();
       return r;
@@ -211,8 +170,6 @@ cpRenderShoots = (function (orig) {
       if (cpSiteMatch(d, 'new', q, i)) n['new']++;
       if (cpSiteMatch(d, 'recent', q, i)) n.recent++;
     });
-    var unknown = CP.siteDates.some(function (d) { return !CP.siteScan[d.path] || CP.siteScan[d.path].error; });
-    if (unknown) n['new'] = '…';
     var chip = function (k, label) {
       return '<button class="cp-fchip' + (sub === k ? ' cp-on' : '') + '" data-cp-site-sub="' + k + '">' + label + ' <small>' + n[k] + '</small></button>';
     };
@@ -221,21 +178,18 @@ cpRenderShoots = (function (orig) {
     var shown = CP.siteDates.filter(function (d, i) { return cpSiteMatch(d, sub, q, i); });
     html += shown.map(function (d) {
       var sum = cpSiteSummary(d.path), sel = CP.sel && CP.sel.siteDate === d.path;
-      var meta = sum ? (sum.shoots.length ? 'съёмок ' + sum.shoots.length + ' · ' : '') + (sum.articles ? 'артикулов ' + sum.articles : 'папок с файлами ' + sum.units.length) + ' · файлов ' + sum.files + ' · ' + cpMb(sum.bytes) : 'читаю…';
+      var meta = sum ? (sum.shoots.length ? 'съёмок ' + sum.shoots.length + ' · ' : '') + 'артикулов ' + sum.units.length + ' · файлов ' + sum.files + ' · ' + cpMb(sum.bytes) : 'читаю…';
       var state = !sum ? '' : !sum.units.length ? '<span class="cp-site-dl">пусто</span>'
-        : sum.nNew ? '<span class="cp-site-new">не скачано ' + sum.nNew + ' из ' + sum.units.length + ' папок</span>'
+        : sum.nNew ? '<span class="cp-site-new">не скачано ' + sum.nNew + ' из ' + sum.units.length + '</span>'
           : '<span class="cp-site-dl">всё скачано' + (sum.last ? ' · ' + cbEsc(cpFmtDate(sum.last.dl)) + (sum.last.by ? ' · ' + cbEsc(sum.last.by) : '') : '') + '</span>';
-      if (!sum && !_cpSiteReading.has(d.path) && !cpSiteEager(d, CP.siteDates.indexOf(d)) && !q && sub !== 'new') meta = 'Открыть, чтобы прочитать файлы';
-      if (sum && !sum.files) meta = '';
-      if (sum && CP.siteScan[d.path].error) { meta = 'Не удалось прочитать. Откройте дату ещё раз'; state = ''; }
       return '<button class="cp-date' + (sel ? ' cp-date-sel' : '') + '" data-cp-date="' + cbEsc(d.path) + '">'
-        + '<div class="cp-date-name">' + cbEsc(d.date ? cpSiteFmt(d.date) : d.name) + '</div>'
+        + '<div class="cp-date-name">' + cbEsc(d.date ? cpSiteFmt(d.date) : d.name) + (d.date && d.name !== d.date ? ' <small>' + cbEsc(d.name) + '</small>' : '') + '</div>'
         + '<div class="cp-date-meta">' + meta + '</div>'
         + (sum && sum.shoots.length ? '<div class="cp-date-shoots">' + sum.shoots.slice(0, 4).map(cbEsc).join('<br>') + (sum.shoots.length > 4 ? '<br>и ещё ' + (sum.shoots.length - 4) : '') + '</div>' : '')
         + (state ? '<div class="cp-site-dates">' + state + '</div>' : '') + '</button>';
     }).join('');
     if (!shown.length) html += '<div class="cp-empty">' + (!CP.siteDates.length ? 'В папке ' + cbEsc(cpStageLabel('site')) + ' пока пусто'
-      : q && _cpSiteBusy ? 'Ищу съёмку в папках дат…' : sub === 'new' ? 'Всё, что лежит в ' + cbEsc(cpStageLabel('site')) + ', уже скачано' : sub === 'recent' ? 'За последние ' + CP.siteRecentDays + ' дней ничего не приходило' : 'Ничего не найдено') + '</div>';
+      : sub === 'new' ? 'Всё, что лежит в ' + cbEsc(cpStageLabel('site')) + ', уже скачано' : sub === 'recent' ? 'За последние ' + CP.siteRecentDays + ' дней ничего не приходило' : 'Ничего не найдено') + '</div>';
     list.innerHTML = html;
     return r;
   };
@@ -284,28 +238,25 @@ cpRenderPanel = (function (orig) {
     var head = '<div class="cp-panel-head"><div><b>' + cbEsc(title) + '</b><small>в папке ' + cbEsc(label) + ' — что сдано в этот день</small></div>'
       + '<span class="cp-sp"></span><button data-cp-p="close" title="Закрыть панель">×</button></div>';
     var sum = cpSiteSummary(sel.siteDate);
-    if (CP.siteScan[sel.siteDate] && CP.siteScan[sel.siteDate].error) {
-      panel.innerHTML = head + '<div class="cp-panel-body"><div class="cp-note cp-warn">Не удалось прочитать папку. Откройте дату ещё раз.</div></div>';
-      return;
-    }
     if (!sum) {
       panel.innerHTML = head + '<div class="cp-panel-body"><div class="cp-note">Читаю папку…</div></div><div class="cp-panel-actions"><div class="cp-sum"></div></div>';
       return;
     }
     var root = sel.siteDate, body = '';
     /* съёмка → артикулы; артикулы, лежащие глубже (бренд/артикул), — путь целиком */
-    var groups = Object.create(null), order = [];
+    var groups = {}, order = [];
     sum.units.forEach(function (u) {
-      var top = u.shoot;
+      var rel = u.path.length > root.length ? u.path.slice(root.length + 1) : '';
+      var top = rel ? rel.split('/')[0] : '';
       if (!groups[top]) { groups[top] = []; order.push(top); }
-      groups[top].push({ u: u, rel: u.rel });
+      groups[top].push({ u: u, rel: rel ? rel.split('/').slice(1).join('/') : '' });
     });
     order.forEach(function (top) {
       var g = groups[top], nNew = g.filter(function (x) { return !x.u.dl; }).length;
       if (sel.open[top] === undefined) sel.open[top] = order.length === 1;   /* одна съёмка — сразу раскрыта */
       var open = sel.open[top];
       if (top) {
-        body += '<div class="cp-fold"><span>' + cbEsc(top) + ' <small>· папок с файлами ' + g.length + (nNew ? ' · <b class="cp-site-new">не скачано ' + nNew + '</b>' : ' · скачано') + '</small></span>'
+        body += '<div class="cp-fold"><span>' + cbEsc(top) + ' <small>· артикулов ' + g.length + (nNew ? ' · <b class="cp-site-new">не скачано ' + nNew + '</b>' : ' · скачано') + '</small></span>'
           + '<button class="cp-fold-exp" data-cp-exp="' + cbEsc(top) + '">' + (open ? 'свернуть' : 'показать') + '</button></div>';
       }
       if (open || !top) g.forEach(function (x) {
@@ -316,11 +267,13 @@ cpRenderPanel = (function (orig) {
       });
     });
     if (!sum.units.length) body += '<div class="cp-note">Папка пустая.</div>';
+    var sc = CP.siteScan[sel.siteDate];
+    if (sc && sc.error) body += '<div class="cp-note cp-warn">Не прочиталась: ' + cbEsc(CPDisk.showPath(sel.siteDate)) + '</div>';
     body += '<div class="cp-note">' + cbEsc(CPDisk.showPath(sel.siteDate)) + '</div>';
     var picked = cpSitePicked(sel, sum), nFiles = 0, bytes = 0;
     picked.forEach(function (u) { nFiles += u.files.length; bytes += u.bytes; });
     var nDone = sum.units.length - sum.nNew;
-    panel.innerHTML = head + '<div class="cp-panel-body">' + body + '</div><div class="cp-panel-actions"><div class="cp-sum">' + (sum.articles ? 'Артикулов <b>' + sum.articles + '</b> · ' : '') + 'папок с файлами <b>' + sum.units.length + '</b>'
+    panel.innerHTML = head + '<div class="cp-panel-body">' + body + '</div><div class="cp-panel-actions"><div class="cp-sum">Артикулов: <b>' + sum.units.length + '</b>'
       + (sum.nNew ? ' · не скачано <b>' + sum.nNew + '</b>' : ' · всё скачано') + ' · файлов ' + sum.files + ' · ' + cpMb(sum.bytes) + '</div>'
       + (nDone ? '<label class="cp-site-skip"><input type="checkbox" data-cp-site-skip' + (sel.skipDl ? ' checked' : '') + '> пропустить уже скачанное (' + nDone + ')</label>' : '')
       + '<button class="cb-primary" data-cp-site-dl="1"' + (nFiles ? '' : ' disabled') + '>' + (sel.skipDl ? 'Скачать нескачанное' : 'Скачать всё за ' + cbEsc(title)) + ' · ' + nFiles + ' файл(ов)</button></div>';
@@ -346,7 +299,7 @@ document.getElementById('cpPanel').addEventListener('click', function (e) {
   if (!entries.length) return;
   var title = sel.date ? sel.date : sel.name;
   var name = CPDisk.safeName(cpStageLabel('site')) + '_' + CPDisk.safeName(title) + (sel.skipDl ? '_нескачанное' : '');
-  cpExportBundle(name, entries, cpStageLabel('site') + ' за ' + (sel.date ? cpSiteFmt(sel.date) : sel.name) + ' · папок с файлами ' + units.length + ', файлов ' + entries.length + '.')
+  cpExportBundle(name, entries, cpStageLabel('site') + ' за ' + (sel.date ? cpSiteFmt(sel.date) : sel.name) + ': артикулов ' + units.length + ', файлов ' + entries.length + '.')
     .then(function (r) {
       var ready = units.filter(function (u) { return u.files.every(function (f) { return r.included.has(f.path); }); });
       return cpSiteMarkDownloaded(root, ready.map(function (u) { return u.path; }));
@@ -363,7 +316,6 @@ function cpSiteMarkDownloaded(datePath, dirs) {
     return CPDisk.proxyProps(p, mark, 15000).then(function () {
       var sc = CP.siteScan[datePath];
       if (!sc) return;
-      delete sc.summary;
       if (p === datePath) sc.rootProps = Object.assign({}, sc.rootProps || {}, mark);
       else sc.props[p] = Object.assign({}, sc.props[p] || {}, mark);
     }, function (e) {
@@ -387,7 +339,7 @@ function cpSiteMarkNew(paths) {
 /* «Обновить» на витрине — «Сайт» тоже перечитывается */
 (function () {
   var b = document.getElementById('cpShelfRefresh');
-  if (b) b.addEventListener('click', function () { CP.siteDatesAt = 0; CP.siteScan = {}; if (CP.stageFilter === 'site') cpSiteRefresh(true); });
+  if (b) b.addEventListener('click', function () { CP.siteDatesAt = 0; CP.siteScan = {}; });
 })();
 
 (function cpSiteCss() {

@@ -222,7 +222,7 @@ CP.siteFreshDates = 2;   /* сколько самых свежих папок-д
 
 /** Какие съёмки лежат в папках этапов: по одному обходу на этап (до 3 уровней). */
 /* запомненное про старые даты «Сайта» — в браузере, отдельно для каждой папки исходников */
-function cpSiteOldKey(archive) { return 'cp_site_old_v3:' + archive; }
+function cpSiteOldKey(archive) { return 'cp_site_old_v2:' + archive; }
 function cpSiteOldCache(archive) {
   if (CP.siteOld && CP.siteOldFor === archive) return CP.siteOld;
   try { return JSON.parse(localStorage.getItem(cpSiteOldKey(archive)) || '{}') || {}; } catch (e) { return {}; }
@@ -232,7 +232,6 @@ function cpSiteOldSave(archive, cache) {
 }
 /** «Обновить» на витрине: старые даты «Сайта» читаются заново. */
 function cpSiteOldReset() {
-  CP.siteHas = {};
   CP.siteOld = null; CP.siteOldOf = {}; CP.siteOldFor = '';
   try { localStorage.removeItem(cpSiteOldKey(CP.archive)); } catch (e) { }
 }
@@ -276,8 +275,7 @@ function cpStageRecentApply() {
       var w = CP.stagePaths[key] = CP.stagePaths[key] || {};
       x.dirs.forEach(function (d) { if ((w[low] || []).indexOf(d) === -1) w[low] = (w[low] || []).concat([d]); });
       var codes = Object.keys(x.codes);
-      /* Подтверждение сайта — по файлам. Отметка о начале копирования не закрывает съёмку. */
-      if (codes.length && CP.stageArts && !(key === 'site' && cpCatalog())) {
+      if (codes.length && CP.stageArts) {
         var a = CP.stageArts[key] = CP.stageArts[key] || {};
         var c = a[low] = a[low] || {};
         codes.forEach(function (code) { if (c[code] === undefined) c[code] = x.codes[code]; });
@@ -299,9 +297,6 @@ function cpReadStage(key, archive, s, preview) {
   var root = s[CP_STAGE_SETTING[key]];
   if (!root || CPDisk.isReadyFolder(cpFolderBase(root))) return Promise.resolve([key, null]);
   var known = new Set((CP.shoots || []).map(function (d) { return d.name.toLowerCase(); }));
-  if (key === 'site' && CP.stageFor === archive) {
-    Object.keys(CP.stagePaths.retouch || {}).forEach(function (low) { known.add(low); });
-  }
   var shootLike = /^\d{4}-\d{2}-\d{2}_./;
   var names = Object.create(null), where = Object.create(null), info = {}, top = [];
   var retouchFolders = key === 'retouch' && cpCatalog() ? new Map() : null;
@@ -316,8 +311,6 @@ function cpReadStage(key, archive, s, preview) {
      буква / номер / съёмка / партия; на время тестирования её сохраняем, программа должна уметь
      читать и её, и ту, которую хотим»): папка съёмки ищется на любом уровне до пятого. */
   var maxDepth = key === 'site' ? 6 : key === 'review' ? 4 : 3;   /* с запасом: «готово» / дата / буква / номер / съёмка (Маша, 10.11: «ещё папки с датами в папке готово») */
-  /* Папка без даты могла появиться в 03 уже после обхода старых дат. */
-  var manual = Array.from(known).filter(function (low) { return !shootLike.test(low); });
   var oldDates = [];
   var level = function (paths, depth, into, inOld) {
     if (!paths.length || depth > maxDepth) return Promise.resolve();
@@ -326,7 +319,7 @@ function cpReadStage(key, archive, s, preview) {
       /* 404 на корне этапа — ошибка доступа или путь исчез, а не пустой список. */
       return depth === 1 && key === 'retouch' ? CPDisk.listDir(p, null, prio).then(function (items) {
         return items.filter(function (x) { return x.type === 'dir' && !CPDisk.isReadyFolder(x.name); });
-      }) : cpListDirs(p, prio, key === 'site');
+      }) : cpListDirs(p, prio);
     }).then(function (lists) {
       var next = [];
       lists.forEach(function (ds) {
@@ -364,7 +357,7 @@ function cpReadStage(key, archive, s, preview) {
           }
         });
       });
-      if (preview && key === 'retouch' && next.length) preview(into, depth === 1 ? retouchFolders : null);
+      if (preview && next.length) preview(into, depth === 1 ? retouchFolders : null);
       return level(next, depth + 1, into, inOld);
     });
   };
@@ -378,14 +371,13 @@ function cpReadStage(key, archive, s, preview) {
     /* папка дня изменилась — или в неё положили дроп (отметка cp_touch: дата папки на Диске от вложенных
        папок не меняется, а дроп, принятый позже, ложится в папку своего дня) — перечитать */
     var sig = function (x) { return (x.modified || '') + ((x.custom_properties || {}).cp_touch ? '|' + x.custom_properties.cp_touch : ''); };
-    var todo = oldDates.filter(function (o) { var c = cache[o.x.path]; return !(c && c.mod === sig(o.x) && manual.every(function (n) { return c.manual.indexOf(n) !== -1; }) && Date.now() - c.at < 15 * 60000); });
-    if (todo.length && preview) preview(where);
+    var todo = oldDates.filter(function (o) { var c = cache[o.x.path]; return !(c && c.mod === sig(o.x)); });
     return cpPool(todo, 2, function (o) {
       var part = { names: {}, where: {}, info: {} };
       return level([o.x.path], o.depth + 1, part, true).then(function () {
-        cache[o.x.path] = { mod: sig(o.x), manual: manual, at: Date.now(), where: part.where, info: part.info };
+        cache[o.x.path] = { mod: sig(o.x), where: part.where, info: part.info };
         dirty = true;
-      });
+      }, function () { });
     }).then(function () {
       var alive = {};
       oldDates.forEach(function (o) { alive[o.x.path] = true; });
@@ -500,27 +492,20 @@ function cpScanRetouch(archive, settings) {
 
 function cpScanStages() {
   var settings = Object.assign({}, CP.settings), archive = CP.archive;
-  var started = new Map();
   var count = function (keys) {
-    return typeof cpCountStageArts === 'function' ? Promise.resolve(cpCountStageArts(keys, started)).catch(function (e) { if (window.console) console.warn('[CP] счёт артикулов', e); }) : Promise.resolve();
+    return typeof cpCountStageArts === 'function' ? Promise.resolve(cpCountStageArts(keys)).catch(function (e) { if (window.console) console.warn('[CP] счёт артикулов', e); }) : Promise.resolve();
   };
   var first = ['retouch', 'approval', 'review'];
   var other = function (key) {
-    var early = key === 'site' && typeof cpStartFreshSite === 'function' ?
-      function (where) { cpStartFreshSite(where, archive, started); } : null;
-    return cpReadStage(key, archive, settings, early).then(function (result) {
+    return cpReadStage(key, archive, settings).then(function (result) {
       if ((CP.settings || {})[CP_STAGE_SETTING[key]] === settings[CP_STAGE_SETTING[key]]) cpApplyStage(archive, result);
     });
   };
-  var retouch = cpScanRetouch(archive, settings);
-  /* Сайт уже знает имена из 03. Читать 02 и 04 до конца для этого не нужно. */
-  var siteDone = retouch.then(function () {
-    if (CP.archive === archive) return other('site').then(function () { if (CP.archive === archive) return count(['site']); });
-  });
-  var stages = Promise.all([retouch, other('approval'), other('review')]).then(function () {
-    if (CP.archive === archive) return count(first);
-  });
-  return Promise.all([stages, siteDone]).then(cpAfterStagesFlush, function (e) { if (window.console) console.warn('[CP] этапы', e); cpAfterStagesFlush(); });
+  return Promise.all([cpScanRetouch(archive, settings), other('approval'), other('review')]).then(function () {
+    if (CP.archive !== archive) return;
+    var siteDone = other('site').then(function () { if (CP.archive === archive) return count(['site']); });
+    return Promise.all([count(first), siteDone]);
+  }).then(cpAfterStagesFlush, function (e) { if (window.console) console.warn('[CP] этапы', e); cpAfterStagesFlush(); });
 }
 
 /* Что читать после этапов (Маша, 17.11.2026: «и архив читай последним»): 00_АРХИВ — только когда
@@ -573,9 +558,18 @@ function cpStageList() {
   box.addEventListener('click', function (e) {
     var b = e.target.closest('[data-cp-stage]');
     if (!b) return;
-    CP.stageFilter = b.getAttribute('data-cp-stage');
-    cpSet('cp_stage', CP.stageFilter);
+    var next = b.getAttribute('data-cp-stage');
+    var previous = next !== CP.stageFilter ? CP.sel : null;
+    CP.stageFilter = next;
+    cpSet('cp_stage', next);
+    /* Старая панель хранит свой этап и команду «Открыть». Отвязываем
+       её вместе с незавершёнными чтениями до смены списка. */
+    if (previous) { CP.sel = null; cpRenderPanel(); }
     cpRenderShoots();
+    if (previous && !next) {
+      var source = (CP.shoots || []).find(function (d) { return d.path === previous.path; });
+      if (source) cpSelectShoot(source.path, source.name, source.modified);
+    }
     if (CP.stageFilter === 'retouch' && (CP.settings || {}).retouch && Date.now() - _cpRetouchReadAt > 5000) cpScanRetouch(CP.archive, CP.settings);
   });
 })();
@@ -794,7 +788,6 @@ document.getElementById('cpShelfRefresh').onclick = function () { cpSiteOldReset
     + '.cp-stages-wait{color:#a3a09a;font-size:11px;align-self:center;margin-left:4px}'
     + '.cp-stages-sep{width:1px;background:#2f2f2c;margin:0 4px}'
     + '.cp-artbar{margin-top:8px;font-size:10px;color:#a3a09a}'
-    + '.cp-site-progress{font-size:13px;line-height:1.45;color:#e3e1dd;margin-bottom:3px;white-space:normal}'
     + '.cp-artbar-line{display:flex;height:10px;border-radius:2px;overflow:hidden;background:#232321;margin-bottom:6px}'
     + '.cp-artbar-line i{display:block;min-width:2px}'
     + '.cp-artbar-leg{white-space:normal;line-height:1.7}.cp-artbar-leg span{white-space:nowrap}.cp-artbar-leg b{color:#f2f2f1;font-weight:600}'

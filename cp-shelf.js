@@ -638,6 +638,9 @@ function cpRenderPanel() {
   if (!sel) { panel.classList.remove('cp-open'); return; }
   panel.classList.add('cp-open');
   var stype = typeof cpShootType === 'function' ? cpShootType(sel.name) : null;
+  var open = !CP.stageFilter && cpCatalog()
+    ? '<button data-cp-p="open" title="Открыть галерею исходников и сохранённый отбор">Отбирать кадры</button>'
+    : '<button data-cp-p="open">Открыть</button>';
   var head = '<div class="cp-panel-head"><div><b>' + cbEsc(sel.name) + '</b>'
     + '<small>' + (sel.modified ? 'изменена ' + cpFmtDate(sel.modified) : '')
     + (stype ? ' · ' + cbEsc(stype.name) + (stype.exportMode === 'folders' ? ', выгрузка как в папках' : '') : '') + '</small></div>'
@@ -650,7 +653,7 @@ function cpRenderPanel() {
     }
     lb += '<div class="cp-note">Считаю кадры во всех папках и читаю отбор... Большие съёмки — до минуты.</div></div>';
     panel.innerHTML = head + lb + '<div class="cp-panel-actions"><div class="cp-sum"></div>'
-      + '<button data-cp-p="open">Открыть</button></div>';
+      + open + '</div>';
     return;
   }
   if (sel.error) {
@@ -729,7 +732,7 @@ function cpRenderPanel() {
   panel.setAttribute('data-path', sel.path);
   panel.innerHTML = head + '<div class="cp-panel-body">' + body + '</div>'
     + '<div class="cp-panel-actions"><div class="cp-sum">' + sum + '</div>'
-    + '<button data-cp-p="open">Открыть</button>'
+    + open
     + '<button class="cb-primary" data-cp-p="download"' + (items.length || others.length ? '' : ' disabled') + '>'
     + (nChecked ? 'Скачать отмеченные папки' : sel.media === 'video' ? 'Скачать только видео' : sel.media === 'novideo' ? 'Скачать без видео' : 'Скачать всё из ' + cbEsc(cpSourceLabel()))
     + ' · ' + (items.length + others.length) + '</button></div>';
@@ -1043,7 +1046,14 @@ document.getElementById('cpPanel').addEventListener('click', function (e) {
   e.preventDefault();
   var act = b.getAttribute('data-cp-p');
   if (act === 'close') { CP.sel = null; cpRenderPanel(); cpMarkSelected(); }
-  else if (act === 'open') cpOpenShoot(sel.path, sel.name, sel.stage || CP.stageFilter);
+  else if (act === 'open') {
+    if (!CP.stageFilter && cpCatalog() && !(CP.shoots || []).some(function (d) { return d.path === sel.path; })) {
+      CP.sel = null; cpRenderPanel(); cpMarkSelected();
+      cbToast('Выберите съёмку в исходниках.');
+      return;
+    }
+    cpOpenShoot(sel.path, sel.name, CP.stageFilter);
+  }
   else if (act === 'download') cpShelfDownload();
   else if (act === 'foldall') {
     var top = cpFolderTree(sel)[''] || [];
