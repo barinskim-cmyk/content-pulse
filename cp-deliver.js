@@ -342,10 +342,10 @@ function cpDownloadChecked() {
 
 function cpSiteRoot() { return (CP.settings && CP.settings.site) || ''; }
 
-function cpListDirs(path, prio) {
+function cpListDirs(path, prio, strict) {
   return CPDisk.listDir(path, null, prio).then(function (items) {
     return items.filter(function (it) { return it.type === 'dir' && !CPDisk.isReadyFolder(it.name); });
-  }, function (e) { if (e && e.status === 404) return []; throw e; });
+  }, function (e) { if (!strict && e && e.status === 404) return []; throw e; });
 }
 
 /* в несколько потоков, по порядку результатов */

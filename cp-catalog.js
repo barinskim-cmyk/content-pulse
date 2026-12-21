@@ -227,44 +227,122 @@ cpStageList = (function (orig) {
    артикулов, а файлы есть — «есть». Отбор и брак — из отбора программы. */
 
 CP.stageArts = {};   /* этап -> {имя съёмки: {код: буква|''} | null — папки артикулов не нашлись} */
-CP.siteHas = {};     /* папка артикула в «Сайте» -> {mod, has}: лежат ли в ней файлы (перечитываем, когда папка изменилась) */
+CP.siteHas = {};
+CP.stageIssues = {};   /* ошибка чтения или материал без распознаваемого артикула */
 
-/** В папке артикула на сайте есть хотя бы один файл (сама папка или вложенные на уровень ниже). */
-function cpSiteDirHas(x) {
-  var was = CP.siteHas[x.path];
-  /* «файлы есть» помним, пока папка не изменилась; «пусто» перепроверяем каждый раз — в пустую папку файлы
-     докладывают позже, а дата изменения папки на Диске от этого меняется не всегда */
-  if (was && was.has && was.mod === (x.modified || '')) return Promise.resolve(true);
-  var junk = /^(\.DS_Store|\._.*|Thumbs\.db|desktop\.ini|\.localized)$/i;
-  var real = function (items) { return (items || []).filter(function (i) { return i.type !== 'dir' && !junk.test(i.name); }).length > 0; };
-  /* хватает начала папки (одна страница на 40 записей): нужен ответ «есть ли хоть один файл», а не весь список */
-  var head = function (p) {
-    return CPDisk.listHead(p, 40, 2).then(function (h) {
-      if (real(h.items) || h.total <= h.items.length) return h.items;
-      return CPDisk.listDir(p, null, 2);   /* в начале одни папки, а записей больше страницы — читаем всю */
-    });
-  };
-  return head(x.path).then(function (items) {
-    if (real(items)) return true;
-    var dirs = (items || []).filter(function (i) { return i.type === 'dir' && !CPDisk.isReadyFolder(i.name); });
+function cpStageArticle(type, name, letters) {
+  name = name.replace(/^(!|\d{1,2})_(?=\D)/, '');
+  var sp = cpLetterSplit(name, letters), rest = sp ? sp.rest : name;
+  if (!sp && /^(IMG|DSC|DSCF|DSCN)_/i.test(name)) return { code: '', letter: '' };
+  var code = cpArtCode(type, rest), letter = sp ? sp.letter : '';
+  /* Даже если буква ещё не в словаре, K_12345 — папка артикула. */
+  var other = !code && CP_LETTER_RE.exec(rest);
+  if (other) { code = cpArtCode(type, other[2]); letter = letter || other[1]; }
+  return { code: code, letter: letter };
+}
+
+function cpStageMedia(x) {
+  return x.type !== 'dir' && x.name.charAt(0) !== '.' && (x.size == null || x.size > 0) &&
+    (/^(image|video)\//i.test(x.mime_type || '') || /\.(jpe?g|png|tiff?|webp|gif|avif|heic|heif|bmp|psd|mov|mp4|webm|m4v|avi|mkv)$/i.test(x.name));
+}
+
+function cpStageWorkDir(x) {
+  return x.type === 'dir' && x.name.charAt(0) !== '_' && !CPDisk.isReadyFolder(x.name);
+}
+
+/* Учитываем содержимое, в том числе в подпапках JPEG. По кнопке всегда читаем заново. */
+function cpSiteDirHas(x, verify, depth) {
+  var cache = CP.siteHas, was = cache[x.path];
+  if (!verify && was && was.mod === (x.modified || '') && Date.now() - was.at < 120000) return Promise.resolve(true);
+  var prio = verify ? undefined : 2;
+  return CPDisk.listHead(x.path, 40, prio).then(function (h) {
+    if (h.items.some(cpStageMedia) || h.total <= h.items.length) return h.items;
+    return CPDisk.listDir(x.path, null, prio);
+  }).then(function (items) {
+    if (items.some(cpStageMedia)) return true;
+    var dirs = items.filter(cpStageWorkDir);
     if (!dirs.length) return false;
-    return cpPool(dirs, 2, function (d) { return head(d.path).then(real, function () { return false; }); }).then(function (r) { return r.some(Boolean); });
-  }, function (e) { if (e && e.status === 404) return false; throw e; }).then(function (has) {
-    CP.siteHas[x.path] = { mod: x.modified || '', has: has };
+    if (depth >= 8) throw new Error('Слишком много уровней вложенности на сайте');
+    return cpPool(dirs, 2, function (d) { return cpSiteDirHas(d, verify, depth + 1); })
+      .then(function (r) { return r.some(Boolean); });
+  }).then(function (has) {
+    if (has) cache[x.path] = { mod: x.modified || '', at: Date.now() };
+    else delete cache[x.path];
     return has;
+  });
+}
+
+/* Один алгоритм для полоски и проверочного чтения по кнопке. Папка в 03
+   задаёт ожидаемый артикул, в 05 его подтверждает только файл с материалом. */
+function cpStageInventory(root, key, type, letters, verify) {
+  var prio = verify ? undefined : key === 'retouch' ? 0 : key === 'site' ? 2 : 1;
+  var result = { codes: {}, dirs: {}, unknown: false };
+  function add(art, path) {
+    result.codes[art.code] = result.codes[art.code] || art.letter;
+    if (path) (result.dirs[art.code] = result.dirs[art.code] || []).push(path);
+  }
+  function walk(paths, depth) {
+    if (!paths.length) return Promise.resolve();
+    if (depth > 8) return Promise.reject(new Error('Слишком много уровней вложенности в папке съёмки'));
+    var next = [], check = [];
+    return cpPool(paths, 4, function (path) {
+      return CPDisk.listDir(path, null, prio).then(function (items) {
+        items.forEach(function (x) {
+          if (cpStageWorkDir(x)) {
+            var art = cpStageArticle(type, x.name, letters);
+            if (!art.code) next.push(x.path);
+            else if (key === 'site') check.push({ x: x, art: art });
+            else add(art, x.path);
+          } else if ((key === 'site' || key === 'retouch') && cpStageMedia(x)) {
+            /* В одной партии встречаются и папки, и отдельные файлы. */
+            var loose = cpStageArticle(type, x.name, letters);
+            if (loose.code) add(loose);
+            else if (key === 'retouch') result.unknown = true;
+          }
+        });
+      });
+    }).then(function () {
+      return cpPool(check, 4, function (k) {
+        return cpSiteDirHas(k.x, verify, 1).then(function (has) { if (has) add(k.art, k.x.path); });
+      });
+    }).then(function () { return walk(next, depth + 1); });
+  }
+  return walk([root], 1).then(function () { return result; });
+}
+
+/* Пока ищем съёмки в старых датах, уже проверяем файлы в свежих.
+   Эти запросы принадлежат одной сверке, проверка по кнопке их не использует. */
+function cpStartFreshSite(where, archive, started) {
+  if (CP.archive !== archive || !cpCatalog()) return;
+  var active = (CP.stagePaths || {}).retouch || {};
+  var ready = cpDictReady();
+  Object.keys(where).forEach(function (low) {
+    if (!active[low]) return;
+    where[low].forEach(function (path) {
+      if (started.has(path)) return;
+      var read = ready.then(function () {
+        return cpStageInventory(path, 'site', cpShootType(cpStageShootName(cpFolderBase(path))), cpRetoucherTags(), false);
+      });
+      started.set(path, read);
+      read.catch(function () { });  /* ошибку обработает cpCountStageArts */
+    });
   });
 }
 var _cpArtsRun = 0, _cpArtsRunOf = {};
 
 /* keys — какие этапы считать (Маша, 17.11.2026: ретушь не ждёт «Сайт»): сначала 02/03/04, потом «Сайт»;
    посчитанное вливается в CP.stageArts, остальные этапы остаются как были. Без keys — все этапы. */
-function cpCountStageArts(keys) {
-  var run = ++_cpArtsRun, archive = CP.archive;
+function cpCountStageArts(keys, started) {
+  var run = ++_cpArtsRun, archive = CP.archive, paint;
   if (!cpCatalog() || !CP.stagePaths) return Promise.resolve();
   var want = keys || Object.keys(typeof CP_STAGE_SETTING === 'object' ? CP_STAGE_SETTING : CP.stagePaths);
   want.forEach(function (k) { _cpArtsRunOf[k] = run; });
-  var known = {};
+  var known = Object.create(null);
   (CP.shoots || []).forEach(function (d) { known[d.name.toLowerCase()] = d.name; });
+  if (CP.stageFor === archive) Object.keys(CP.stagePaths.retouch || {}).forEach(function (low) {
+    var p = CP.stagePaths.retouch[low][0];
+    if (p && !known[low]) known[low] = cpStageShootName(cpFolderBase(p));
+  });
   var letters = [];
   var jobs = [];
   /* ретушь — первой: её счёт человек ждёт на экране; потом 04 и 02, «Сайт» — последним */
@@ -276,7 +354,7 @@ function cpCountStageArts(keys) {
        там лежит сданное за месяцы. */
     Object.keys(w).forEach(function (low) { if (known[low] || key !== 'site') jobs.push({ key: key, low: low, name: known[low] || low, paths: w[low] }); });
   });
-  var fresh = {}, dirsAll = {};   /* dirsAll: этап -> съёмка -> код -> папки артикула (для зеркала, cp-mirror.js) */
+  var fresh = {}, issues = {}, dirsAll = {};   /* dirsAll: этап -> съёмка -> код -> папки артикула (для зеркала, cp-mirror.js) */
   var oldOf = (CP.siteOldFor === archive && CP.siteOldOf) || {}, oldCache = (CP.siteOldFor === archive && CP.siteOld) || {}, oldDirty = false;
   /* буквы ретушёров и правила кода артикула — из словаря тегов и структуры съёмок: считаем, когда они
      прочитаны (18.11.2026: без словаря папка «K_23466…» не считалась папкой артикула — артикул пропадал
@@ -285,78 +363,46 @@ function cpCountStageArts(keys) {
   return ready.then(function () {
     letters = typeof cpRetoucherTags === 'function' ? cpRetoucherTags() : [];
     return cpPool(jobs, 4, function (j) {
-    var type = typeof cpShootType === 'function' ? cpShootType(j.name) : null;
-    var prio = j.key === 'retouch' ? 0 : j.key === 'site' ? 2 : 1;   /* очерёдность запросов к Диску (cp-disk.js) */
-    var codes = {}, found = false;
-    var take = function (c) { if (!c) return; found = true; Object.keys(c).forEach(function (k) { codes[k] = codes[k] || c[k]; }); };
-    /* одна папка съёмки на этапе -> {код: буква} или null (артикулов не нашлось) */
-    function walkOne(root) {
-      var c = {}, any = false;
-      function walk(paths, depth) {
-        if (!paths.length || depth > 4) return Promise.resolve();
-        return cpPool(paths, 4, function (p) {
-          return CPDisk.listDir(p, null, prio).then(null, function (e) { if (e && e.status === 404) return []; throw e; });
-        }).then(function (lists) {
-          var next = [], check = [];
-          lists.forEach(function (items) {
-            var here = 0, files = [];
-            (items || []).forEach(function (x) {
-              if (x.type !== 'dir') { files.push(x.name); return; }
-              if (x.name.charAt(0) === '_' || CPDisk.isReadyFolder(x.name)) return;
-              var name = x.name.replace(/^(!|\d{1,2})_(?=\D)/, ''), letter = '';
-              var sp = cpLetterSplit(name, letters);
-              if (sp) { letter = sp.letter; name = sp.rest; }
-              var code = cpArtCode(type, name);   /* папка-дата и папка партии («Y_1») — не артикул: идём внутрь */
-              /* приставка не из словаря («D_23466…»: буквы D в словаре нет) — папка всё равно этого артикула, и её
-                 кто-то забрал; раньше такая папка не считалась вовсе, и артикул пропадал из ретуши */
-              if (!code) { var om = CP_LETTER_RE.exec(name), oc = om ? cpArtCode(type, om[2]) : ''; if (oc) { code = oc; letter = letter || om[1]; } }
-              if (!code) { next.push(x.path); return; }
-              here++;
-              /* «Сайт»: пустая папка артикула — не «сдано» (в папку сайта могли положить всю структуру целиком) */
-              if (j.key === 'site') { check.push({ x: x, code: code, letter: letter }); return; }
-              any = true; c[code] = c[code] || letter;
-              var da = ((dirsAll[j.key] = dirsAll[j.key] || {})[j.low] = dirsAll[j.key][j.low] || {});
-              (da[code] = da[code] || []).push(x.path);
-              /* где лежит папка артикула — для «Убрать из ретуши сданное» */
-            });
-            /* «Сайт»: папок артикулов нет, файлы лежат россыпью — артикул по началу имени файла («74595_1.jpg») */
-            if (j.key === 'site' && !here) files.forEach(function (n) { var fc = cpArtCode(type, n); if (fc) { any = true; if (c[fc] === undefined) c[fc] = ''; } });
-          });
-          return cpPool(check, 4, function (k) {
-            return cpSiteDirHas(k.x).then(function (has) {
-              if (!has) return;
-              any = true; c[k.code] = c[k.code] || k.letter;
-              var ds = ((dirsAll.site = dirsAll.site || {})[j.low] = dirsAll.site[j.low] || {});
-              (ds[k.code] = ds[k.code] || []).push(k.x.path);
-            });
-          }).then(function () { return walk(next, depth + 1); });
-        });
-      }
-      return walk([root], 1).then(function () { return any ? c : null; });
-    }
-    /* папки в старых датах «Сайта» — из запомненного, без запросов к Диску */
-    var live = [];
-    j.paths.forEach(function (p) {
-      var ent = j.key === 'site' && oldOf[p] ? oldCache[oldOf[p]] : null;
-      if (ent && ent.arts && ent.arts[p] !== undefined) take(ent.arts[p]);
-      else live.push(p);
-    });
-    return cpPool(live, 2, function (p) {
-      return walkOne(p).then(function (c) {
-        take(c);
+      var type = typeof cpShootType === 'function' ? cpShootType(j.name) : null;
+      var codes = {}, found = false;
+      var take = function (c) { if (!c) return; found = true; Object.keys(c).forEach(function (k) { codes[k] = codes[k] || c[k]; }); };
+      var problems = issues[j.key] = issues[j.key] || Object.create(null);
+      /* папки в старых датах «Сайта» — из запомненного, без запросов к Диску */
+      var live = [];
+      j.paths.forEach(function (p) {
         var ent = j.key === 'site' && oldOf[p] ? oldCache[oldOf[p]] : null;
-        if (ent) { (ent.arts = ent.arts || {})[p] = c; oldDirty = true; }
+        if (ent && ent.arts && ent.arts[p] !== undefined) take(ent.arts[p]);
+        else live.push(p);
       });
-    }).then(function () {
-      (fresh[j.key] = fresh[j.key] || {})[j.low] = found ? codes : null;
-    }, function () {
-      /* папка не прочиталась — оставляем прошлый счёт, а не «есть» без числа */
-      var old = CP.stageArtsFor === archive ? (CP.stageArts[j.key] || {})[j.low] : undefined;
-      if (old !== undefined) (fresh[j.key] = fresh[j.key] || {})[j.low] = old;
-    });
+      return cpPool(live, 2, function (p) {
+        var read = j.key === 'site' && started && started.get(p);
+        return (read || cpStageInventory(p, j.key, type, letters, false)).then(function (res) {
+          var c = Object.keys(res.codes).length ? res.codes : null;
+          take(c);
+          if (res.unknown) problems[j.low] = 'unknown';
+          var byName = dirsAll[j.key] = dirsAll[j.key] || Object.create(null);
+          var dest = byName[j.low] = byName[j.low] || {};
+          Object.keys(res.dirs).forEach(function (code) { dest[code] = (dest[code] || []).concat(res.dirs[code]); });
+          var ent = j.key === 'site' && oldOf[p] ? oldCache[oldOf[p]] : null;
+          if (ent) { (ent.arts = ent.arts || {})[p] = c; oldDirty = true; }
+        });
+      }).then(function () {
+        (fresh[j.key] = fresh[j.key] || Object.create(null))[j.low] = found ? codes : null;
+      }, function () {
+        problems[j.low] = 'failed';
+        var old = CP.stageArtsFor === archive && j.key !== 'site' && (CP.stageArts[j.key] || {})[j.low];
+        (fresh[j.key] = fresh[j.key] || Object.create(null))[j.low] = old || null;
+      }).then(function () {
+        /* Не ждём самую медленную съёмку, чтобы показать счёт остальных. */
+        if (j.key !== 'site' || _cpArtsRunOf.site !== run || CP.archive !== archive || CP.stageArtsFor !== archive) return;
+        (CP.stageArts.site = CP.stageArts.site || Object.create(null))[j.low] = fresh.site[j.low];
+        (CP.stageIssues.site = CP.stageIssues.site || Object.create(null))[j.low] = problems[j.low];
+        if (!paint) paint = setTimeout(function () { paint = null; if (CP.archive === archive) cpRenderShoots(); }, 80);
+      });
     });
   }).then(function () {
     if (CP.archive !== archive) return;
+    clearTimeout(paint);
     /* этап пересчитали ещё раз, пока считался этот, — берём более свежий счёт */
     var mine = want.filter(function (k) { return _cpArtsRunOf[k] === run; });
     if (!mine.length) return;
@@ -364,6 +410,8 @@ function cpCountStageArts(keys) {
     var same = CP.stageArtsFor === archive, arts = same ? Object.assign({}, CP.stageArts) : {};
     mine.forEach(function (k) { if (fresh[k]) arts[k] = fresh[k]; else delete arts[k]; });
     CP.stageArts = arts;
+    if (!same) CP.stageIssues = {};
+    mine.forEach(function (k) { CP.stageIssues[k] = issues[k] || {}; });
     var dmap = same && CP.stageDirs ? Object.assign({}, CP.stageDirs) : {};
     mine.forEach(function (k) { if (dirsAll[k]) dmap[k] = dirsAll[k]; else delete dmap[k]; });
     CP.stageDirs = dmap;
@@ -398,28 +446,62 @@ function cpArtsLeft(d, key) {
   return Object.keys(c).filter(function (code) { return !ahead[code]; }).length;
 }
 
+/* Готовность именно папки ретуши. Равные размеры двух списков недостаточны. */
+function cpRetouchProgress(name) {
+  var low = name.toLowerCase(), paths = CP.stagePaths || {}, read = CP.stageReadFor || {};
+  if (!(CP.settings || {}).site || !cpCatalog() || CP.stageFor !== CP.archive ||
+      !((paths.retouch || {})[low] || []).length) return null;
+  var rt = (CP.stageArts.retouch || {})[low];
+  var site = (CP.stagePresence.site || {})[low] ? (CP.stageArts.site || {})[low] : null;
+  var source = (CP.shoots || []).find(function (d) { return d.name.toLowerCase() === low; });
+  var checked = source && source.cpArchCheck;
+  var count = checked || (source && cpArchCount(source));
+  var retouchCodes = Object.keys(rt || {});
+  var codes = Array.from(new Set(retouchCodes.concat(checked && checked.expected || [])));
+  var total = Math.max(codes.length, count ? count.n - count.brak : 0);
+  var found = codes.filter(function (c) { return site && Object.hasOwn(site, c); });
+  var rtIssue = (CP.stageIssues.retouch || {})[low];
+  var failed = rtIssue === 'failed' || (CP.stageIssues.site || {})[low] === 'failed' ||
+    (CP.stageFailed || []).some(function (k) { return k === 'site' || k === 'retouch'; });
+  var pending = CP.stageArtsFor !== CP.archive || read.site !== CP.archive || read.retouch !== CP.archive ||
+    rt === undefined || site === undefined;
+  var message = failed ? 'Не удалось сверить с сайтом' : pending ? 'Сверяю с сайтом…' :
+    !retouchCodes.length ? 'Не нашёл артикулов для сверки' : rtIssue === 'unknown' ? 'Есть кадры без артикула в ретуши' : '';
+  var sourceReady = !source || (checked && !checked.busy && !checked.rest);
+  return { retouchCodes: retouchCodes, total: total, found: found, message: message,
+    complete: !message && sourceReady && found.length === total && !!((paths.site || {})[low] || []).length };
+}
+
 /** Где лежат артикулы съёмки: [{key, label, n (-1 — есть, но без папок артикулов), took}] или null. */
 function cpArtPhys(d) {
   if (!cpCatalog() || CP.stageArtsFor !== CP.archive) return null;
   var low = d.name.toLowerCase(), out = [];
+  var progress = cpRetouchProgress(d.name);
   CP_PHYS_ORDER.forEach(function (key) {
     if (!(CP.settings && CP.settings[CP_STAGE_SETTING[key]])) return;
     var pres = CP.stagePresence[key] && CP.stagePresence[key][low];
-    /* «Сайт» читается за последние 7 дней: что сдано раньше, берём из сводки отбора (отметки программы) */
-    var sum = key === 'site' && typeof cpSumOf === 'function' ? cpSumOf(d) : null;
-    var byMarks = sum && sum.k ? (sum.k[5] || 0) : 0;
-    if (!pres) {
-      if (byMarks) out.push({ key: key, label: cpStageLabel(key), n: byMarks, took: 0, marks: true });
+    if (key === 'site' && progress) {
+      out.push({ key: key, label: 'На сайте', n: progress.message ? -1 : progress.found.length,
+        codes: progress.found, total: progress.total, message: progress.message,
+        paths: (CP.stagePaths.site || {})[low] || [] });
       return;
     }
+    if (!pres) return;
     var c = (CP.stageArts[key] || {})[low];
     var ahead = c ? cpArtsAhead(low, key) : {};
     var codes = c ? Object.keys(c).filter(function (k) { return !ahead[k]; }) : [];
     var n = c ? codes.length : -1;
-    if (n >= 0 && byMarks > n) n = byMarks;
+    if (key === 'site') {
+      var sum = cpSumOf(d), total = sum && sum.k.reduce(function (a, b) { return a + b; }, 0) - (sum.k[6] || 0);
+      var issue = (CP.stageIssues.site || {})[low] || (CP.stageFailed || []).indexOf('site') >= 0;
+      out.push({ key: key, label: 'На сайте', n: issue || c === undefined ? -1 : codes.length, total: total,
+        message: issue ? 'Не удалось сверить с сайтом' : c === undefined ? 'Сверяю с сайтом…' : '',
+        codes: codes, paths: (CP.stagePaths.site || {})[low] || [] });
+      return;
+    }
     if (n === 0) {
       /* всё, что лежит в папке этапа, уже ушло дальше; про ретушь всё равно говорим — папка-то лежит */
-      if (key === 'retouch' && c) out.push({ key: key, label: cpStageLabel(key), n: 0, took: 0, all: Object.keys(c).length, codes: Object.keys(c), paths: ((CP.stagePaths[key] || {})[low] || []) });
+      if (key === 'retouch' && c) out.push({ key: key, label: cpStageLabel(key), n: 0, took: 0, all: !progress || (!progress.message && progress.found.length === progress.total) ? Object.keys(c).length : 0, codes: Object.keys(c), paths: ((CP.stagePaths[key] || {})[low] || []) });
       return;
     }
     out.push({ key: key, label: cpStageLabel(key), n: n, took: c ? codes.filter(function (k) { return c[k]; }).length : 0,
@@ -432,8 +514,15 @@ var CP_PHYS_CLS = { approval: 'k2', retouch: 'k3', review: 'k7', site: 'k5' };
 
 function cpArtBarPhys(sum, phys) {
   var n = sum ? sum.k.reduce(function (a, b) { return a + b; }, 0) : 0;
+  /* В 03 знаменатель и вся полоска относятся к одной и той же папке. */
+  var site = phys.find(function (x) { return x.key === 'site'; });
+  var retouch = CP.stageFilter === 'retouch' && site && site.total;
+  if (retouch) {
+    n = site.total;
+    if (site.n === n) phys = phys.filter(function (x) { return x.key === 'site' || x.key === 'retouch'; });
+  }
   var placed = phys.reduce(function (a, x) { return a + Math.max(0, x.n); }, 0);
-  var brak = sum ? sum.k[6] : 0;
+  var brak = !retouch && sum ? sum.k[6] : 0;
   var line = '';
   if (n || placed) {
     var rest = Math.max(0, n - placed - brak);
@@ -441,23 +530,31 @@ function cpArtBarPhys(sum, phys) {
       + phys.map(function (x) { return x.n > 0 ? '<i class="cp-' + CP_PHYS_CLS[x.key] + '" style="flex:' + x.n + '" title="' + cbEsc(x.label) + ': ' + x.n + '"></i>' : ''; }).join('')
       + (brak ? '<i class="cp-k6" style="flex:' + brak + '" title="брак: ' + brak + '"></i>' : '') + '</div>';
   }
-  var leg = [];
-  if (n) leg.push('артикулов ' + n);
+  var leg = [], headline = '';
+  if (n && !retouch) leg.push('артикулов ' + n);
   if (sum && sum.filled) leg.push('<span><i class="cp-k1"></i>отобрано <b>' + sum.filled + '</b></span>');
   if (sum && sum.empty) leg.push('<span class="cp-warn" title="Карточка заведена по папке артикула, но кадров JPG в папке нет (пустая, только видео или другой формат). Откройте съёмку — такая карточка помечена «нет кадров».">пустых карточек <b>' + sum.empty + '</b></span>');
   phys.forEach(function (x) {
     /* наведите — что именно посчитано: какие артикулы и в каких папках программа их нашла */
     var tip = (x.codes && x.codes.length ? 'артикулы: ' + x.codes.slice().sort().slice(0, 60).join(', ') + (x.codes.length > 60 ? '…' : '') : 'папок артикулов не нашлось')
       + (x.paths && x.paths.length ? '\nпапки: ' + x.paths.slice(0, 12).map(function (pth) { return CPDisk.showPath(pth); }).join('\n') + (x.paths.length > 12 ? '\n…' : '') : '');
+    if (x.key === 'site') {
+      var value = x.message ? cbEsc(x.message) : 'На сайте <b>' + x.n + (x.total ? ' из ' + x.total : '') + '</b>';
+      var label = '<span title="' + cbEsc(tip) + '"' + (x.n && x.n === x.total ? ' style="color:#a6d6ad"' : '') + '>' + value + '</span>';
+      if (CP.stageFilter === 'retouch') headline = '<div class="cp-site-progress">' + label + '</div>';
+      else leg.push(label);
+      return;
+    }
+    if (x.key === 'retouch' && ((!x.n && !x.all) || (x.n < 0 && site && site.message))) return;
     if (x.n === 0 && x.all) {
-      leg.push('<span title="' + cbEsc(tip) + '" style="color:#8a877f">' + cbEsc(x.label) + ': всё сдано (в папке ещё лежит ' + x.all + ')</span>');
+      leg.push('<span title="' + cbEsc(tip) + '" style="color:#8a877f">' + cbEsc(x.label) + ': всё сдано</span>');
       return;
     }
     leg.push('<span title="' + cbEsc(tip) + '"><i class="cp-' + CP_PHYS_CLS[x.key] + '"></i>' + cbEsc(x.label) + ' <b>' + (x.n < 0 ? 'есть' : x.n) + '</b>' + (x.took ? ' (забрали ' + x.took + ')' : '') + '</span>');
   });
   if (brak) leg.push('<span><i class="cp-k6"></i>брак <b>' + brak + '</b></span>');
-  if (!leg.length) return '';
-  return '<div class="cp-artbar">' + line + '<div class="cp-artbar-leg">' + leg.join(' · ') + '</div></div>';
+  if (!leg.length && !headline) return '';
+  return '<div class="cp-artbar">' + line + headline + '<div class="cp-artbar-leg">' + leg.join(' · ') + '</div></div>';
 }
 
 /* Папки этапа без пары в исходниках тоже видны на витрине. */

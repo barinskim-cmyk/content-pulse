@@ -833,6 +833,122 @@ async function retouchWithoutSourcesChecks(ctx, base) {
   await page.close();
 }
 
+async function retouchSiteChecks(ctx, base) {
+  const page = await ctx.newPage(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const cat = 'disk:/Проверка сдачи', rt = cat + '/03_РЕТУШЬ', source = cat + '/01_ИСХОДНИКИ', site = cat + '/05_САЙТ';
+  const name = '2026-01-03_МОДЕЛЬ_Тест', manual = 'Без даты', orig = rt + '/!_' + name + ' +', target = rt + '/ГОТОВО/!_' + name + ' +';
+  const date = site + '/15.01.26', first = date + '/P/1/' + name + '/P_10', second = site + '/14.01.26/K/2/' + name + '/Бренд';
+  const last = second + '/Q_51020_модель/JPEG/20.jpg', loose = first + '/P_51019_1.jpg';
+  function dir(path) {
+    for (let d = path; d.startsWith(cat); d = d.slice(0, d.lastIndexOf('/'))) DIRS.add(d);
+  }
+  function file(path) { dir(path.slice(0, path.lastIndexOf('/'))); FILES.set(path, Buffer.from('test')); }
+  [source, rt + '/ГОТОВО', rt + '/Пустая', rt + '/Без сайта/51021', rt + '/' + manual + '/012345'].forEach(dir);
+  for (let i = 1; i <= 15; i++) dir(site + '/' + String(i).padStart(2, '0') + '.01.26');
+  for (let i = 1; i <= 20; i++) {
+    file(orig + '/Бренд/P_' + (51000 + i) + '_модель/retouch.jpg');
+    if (i <= 18) file(first + '/' + (51000 + i) + '_модель/photo.jpg');
+  }
+  file(first + '/51001_2.jpg');
+  file(first + '/51999_1.jpg');
+  file(second + '/Q_51020_модель/JPEG/.DS_Store');
+  file(second + '/Q_51020_модель/readme.txt');
+  file(date + '/Y/2/' + manual + '/012345_1.jpg');
+  file(site + '/01.01.26/K/1/2026-01-01_Старая/52000/photo.jpg');
+  const paired = '2026-01-02_Тест_с_исходниками';
+  file(source + '/' + paired + '/640001/a.jpg');
+  file(source + '/' + paired + '/640002/b.jpg');
+  file(rt + '/' + paired + '/640001/a.jpg');
+  file(date + '/Y/3/' + paired + '/640001/a.jpg');
+  const before = MOVED.length;
+  await page.addInitScript(catalog => {
+    window.prevShelf = ['cp_archive', 'cp_catalog', 'cp_stage'].map(key => [key, localStorage.getItem(key)]);
+    localStorage.setItem('cp_archive', catalog);
+    localStorage.setItem('cp_catalog', catalog);
+    localStorage.setItem('cp_stage', 'retouch');
+  }, cat);
+  const row = n => page.locator('#cpShelfList .cp-shoot[data-name="' + n + '"]');
+  const button = page.locator('#cpShelfList [data-cp-rt-clean="' + name + '"]');
+  const refresh = () => page.evaluate(async () => { cpSiteOldReset(); await cpScanStages(); });
+  const click = async () => {
+    await button.click({ timeout: 5000 });
+    await page.waitForFunction(() => !_cpArchivingRetouch);
+  };
+  await page.goto(base + '#access_token=TESTTOKEN&token_type=bearer');
+  await row(name).waitFor();
+  await refresh();
+  await page.waitForFunction(n => CP.shoots.find(s => s.name === n)?.cpArchCheck?.n === 2, paired, { timeout: 5000 });
+  const pairedButton = page.locator('#cpShelfList [data-cp-rt-clean="' + paired + '"]');
+  check('полный состав исходников больше остатка в 03, частично сданную съёмку архивировать нельзя',
+    /На сайте 1 из 2/.test(await row(paired).textContent()) && !await pairedButton.count(), await row(paired).textContent());
+  file(date + '/Y/3/' + paired + '/640002/b.jpg');
+  await refresh();
+  await pairedButton.waitFor({ timeout: 5000 });
+  check('при совпадении полного состава есть предложение переноса, а исходники остаются на месте',
+    /На сайте 2 из 2/.test(await row(paired).textContent()) && DIRS.has(source + '/' + paired) && DIRS.has(rt + '/' + paired));
+  await pairedButton.click();
+  await page.waitForFunction(() => !_cpArchivingRetouch);
+  check('при ручной архивации только 03 исходники и обе выдачи остаются на месте',
+    DIRS.has(rt + '/ГОТОВО/' + paired) && FILES.has(source + '/' + paired + '/640001/a.jpg')
+    && FILES.has(source + '/' + paired + '/640002/b.jpg') && FILES.has(date + '/Y/3/' + paired + '/640001/a.jpg')
+    && FILES.has(date + '/Y/3/' + paired + '/640002/b.jpg'));
+  check('в ретуши без исходников считаются только совпавшие артикулы, без дублей, пустых папок и текстовых файлов',
+    /На сайте 18 из 20/.test(await row(name).textContent()) && !await button.count()
+    && await row(name).locator('.cp-artbar-line .cp-k3').count() === 1, await row(name).textContent());
+  check('съёмка без даты находится в 05, без папки в 05 виден ноль, пустая не закрывается',
+    /На сайте 1 из 1/.test(await row(manual).textContent()) && /На сайте 0 из 1/.test(await row('Без сайта').textContent())
+    && !await page.locator('[data-cp-rt-clean="Пустая"]').count());
+  file(loose);
+  await refresh();
+  check('файл с буквой рядом с папками засчитывается, чужой код не закрывает остаток',
+    /На сайте 19 из 20/.test(await row(name).textContent()) && !await button.count(), await row(name).textContent());
+  file(last);
+  await refresh();
+  check('в двух датах все 20 из 20, целиком зелёная шкала и отдельная кнопка, автоматического переноса нет',
+    /На сайте 20 из 20/.test(await row(name).textContent()) && await row(name).locator('.cp-artbar-line i').count() === 1
+    && await row(name).locator('.cp-artbar-line .cp-k5').count() === 1 && await button.count() === 1
+    && MOVED.length === before + 1 && DIRS.has(orig) && !DIRS.has(target), await row(name).textContent());
+  FILES.delete(last);
+  await click();
+  check('исчезнувший файл обнаружен при повторном чтении без кеша, переноса нет',
+    DIRS.has(orig) && !await button.count() && /На сайте 19 из 20/.test(await row(name).textContent()) && MOVED.length === before + 1);
+  file(last);
+  await refresh();
+  LIST_FAIL = /Q_51020_модель\/JPEG$/;
+  try {
+    await click();
+    check('при ошибке чтения во время проверки папка остаётся в 03', DIRS.has(orig) && MOVED.length === before + 1);
+    await refresh();
+    check('при ошибке сканирования нет прежней зелёной отметки и кнопки', /Не удалось сверить/.test(await row(name).textContent())
+      && !await button.count() && !await row(name).locator('.cp-artbar-line .cp-k5').count());
+  } finally { LIST_FAIL = null; }
+  await refresh();
+  dir(target);
+  await click();
+  check('одноимённая папка в Готово защищена от замены и дублирования', DIRS.has(orig) && DIRS.has(target) && MOVED.length === before + 1);
+  DIRS.delete(target);
+  await button.evaluate(b => { b.click(); b.click(); });
+  await page.waitForFunction(() => !_cpArchivingRetouch);
+  check('даже по двойному нажатию только один перенос в существующую ГОТОВО с исходным именем, 01 и 05 не затронуты',
+    MOVED.length === before + 2 && MOVED.at(-1) === orig + ' -> ' + target && !DIRS.has(orig) && !TRASHED.includes(orig)
+    && FILES.has(target + '/Бренд/P_51001_модель/retouch.jpg') && FILES.has(last) && FILES.has(loose)
+    && DIRS.has(source) && !DIRS.has(source + '/' + name) && !await row(name).count(), JSON.stringify(MOVED.slice(before)));
+  await page.locator('[data-cp-stage="site"]').click();
+  await page.waitForFunction(() => CP.siteDates?.length === 15 && !_cpSiteBusy && Object.keys(CP.siteScan).length >= 4);
+  await page.waitForFunction(() => document.querySelectorAll('#cpShelfList .cp-date').length === 15);
+  const dates = await page.evaluate(date => [Object.keys(CP.siteScan).length, cpSiteSummary(date).shoots], date);
+  check('на вкладке сайта сразу видны 15 дат, загружены только 4 свежие, видны имена съёмок вместо букв',
+    await page.locator('#cpShelfList .cp-date').count() === 15 && dates[0] === 4 && dates[1].includes(name) && dates[1].includes(manual), JSON.stringify(dates));
+  await page.fill('#cpShelfSearch', 'Старая');
+  await page.waitForFunction(() => !_cpSiteBusy && Object.keys(CP.siteScan).length === 15);
+  await page.locator('[data-cp-date$="01.01.26"]').waitFor({ timeout: 5000 });
+  check('поиск дочитывает старые даты', await page.locator('#cpShelfList .cp-date').count() === 1);
+  check('сверка и перенос без ошибок браузера', !errors.length, errors.join(' | '));
+  await page.evaluate(() => window.prevShelf.forEach(([key, value]) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value)));
+  await page.close();
+}
+
 async function stageWorkflowChecks(ctx, base) {
   const page = await ctx.newPage(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -1329,6 +1445,7 @@ async function articleFolderChecks(ctx, base) {
     await retouchLookChecks(ctx, base);
     await stageWorkflowChecks(ctx, base);
     await retouchWithoutSourcesChecks(ctx, base);
+    await retouchSiteChecks(ctx, base);
     await articleFolderChecks(ctx, base);
     await browser.close(); srv.close();
     process.exit(results.some(r => !r[1]) ? 1 : 0);
@@ -3603,12 +3720,11 @@ async function articleFolderChecks(ctx, base) {
         && FILES.has(archiveDir + '/Брак/74009_модель/k9.jpg') && !DIRS.has(AB) && DIRS.has(AP) && rtWas > 0 && DIRS.has(retouch));
       await page.evaluate(async () => { await cpScanStages(); document.querySelector('#cpStages [data-cp-stage="archive"]').click(); });
       await page.locator('#cpShelfList .cp-shoot[data-name="' + AN + '"]').click();
-      let cleanup = '';
-      page.once('dialog', d => { cleanup = d.message(); d.accept(); });
       await page.locator('#cpPanel [data-cp-rt-clean]').click();
-      for (let i = 0; i < 60 && DIRS.has(retouch); i++) await page.waitForTimeout(100);
-      check('папка съёмки уходит из ретуши только по отдельному клику; архив и сайт остаются', !DIRS.has(retouch) && TRASHED.includes(retouch)
-        && DIRS.has(archiveDir) && FILES.has(AS + '/Y_1/74001_1.jpg') && /Корзину/.test(cleanup), cleanup);
+      await page.waitForFunction(() => !_cpArchivingRetouch);
+      check('после закрытия исходников ручная архивация 03 сохраняет архив и сайт',
+        !DIRS.has(retouch) && !TRASHED.includes(retouch) && DIRS.has(K + '/03_РЕТУШЬ/Готово/' + AN)
+        && DIRS.has(archiveDir) && FILES.has(AS + '/Y_1/74001_1.jpg'), MOVED.slice(-2).join());
       await page.evaluate(() => { CP.stageFilter = ''; cpRenderShoots(); });
       /* 2.0.107: перенос в архив оборвался (до 2.0.106) — часть в архиве, часть в исходниках: «Доперенести в архив» */
       if (!global.__split107) {
@@ -4701,6 +4817,7 @@ async function articleFolderChecks(ctx, base) {
   await retouchLookChecks(ctx, base);
   await stageWorkflowChecks(ctx, base);
   await retouchWithoutSourcesChecks(ctx, base);
+  await retouchSiteChecks(ctx, base);
   await articleFolderChecks(ctx, base);
   await retouchBrakChecks(ctx, base);
   await browser.close(); srv.close();
