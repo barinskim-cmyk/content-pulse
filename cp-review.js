@@ -1372,6 +1372,15 @@ function cpStageTagIndex(sel) {
   var m = (data.meta && data.meta.cp) || {}, status = m.status || {}, cst = m.cardStatus || {};
   var src = String(sel.path || '').replace(/\/+$/, '') + '/';
   var letters = typeof cpRetoucherTags === 'function' ? cpRetoucherTags() : [];
+  /* Если словарь не загрузился, узнаём уже подписанные папки 03 по записям
+     этой съёмки. В кнопки назначения попадают только буквы из словаря. */
+  if (!letters.length && sel.stage === 'retouch' && cpIsRetouchPath(sel.path)) {
+    var saved = new Set();
+    [m.rtLetter, m.rtdl, m.rtFileLetters].forEach(function (map) {
+      Object.values(map || {}).forEach(function (rec) { if (rec && rec.l) saved.add(rec.l); });
+    });
+    letters = Array.from(saved);
+  }
   var byRel = {}, byStem = {}, tagsOf = {}, cardOf = {}, cardsByCode = Object.create(null), cardsById = Object.create(null);
   photos.forEach(function (p) {
     if (!p.disk) return;
@@ -1426,8 +1435,16 @@ function cpStageTagIndex(sel) {
       if (rtdl) {
         var rec = rtdl[k.key], rid = cpRidShort(f);
         if (rec && rec.rid && rid && rec.rid !== rid) rec = null;   /* на этом месте лежит уже другая копия */
-        f.cpTook = rec || (k.letter ? { l: k.letter, folder: true } : null);
-        if (rec && rec.l) tags[rec.l] = true;
+        /* У файлов без папки артикула букву некуда дописать на Диске.
+           Назначение отдельно от истории скачиваний, до замены файла. */
+        var assigned = !article && m.rtFileLetters && m.rtFileLetters[k.key];
+        if (assigned && assigned.rid && rid && assigned.rid !== rid) assigned = null;
+        var letter = assigned ? assigned.l : k.letter;
+        f.cpTook = rec || (letter ? { l: letter, folder: true } : null);
+        if (assigned) {
+          if (k.letter) delete tags[k.letter];
+          if (letter) tags[letter] = true;
+        } else if (rec && rec.l) tags[rec.l] = true;
         f.cpDone = isDone(k, f.cpCards);
         if (f.cpDone && !f.cpTook) f.cpTook = { l: '', done: true };
       }
@@ -1450,6 +1467,7 @@ function cpStageTagIndex(sel) {
     });
   };
   (sel.stageFiles || []).forEach(index);
+  return letters;
 }
 
 /** Файл этапа проходит отмеченные теги (отмечено несколько — подходит любой). */
@@ -1816,6 +1834,7 @@ function cpStageMarkTaken(sel, files, who, name, r) {
       var rec = { l: who, by: actor, ts: now, export: name, n: (cur && cur.n ? cur.n : 0) + 1 };
       if (rid) rec.rid = rid;
       map[f.cpKey] = rec;
+      if (who && m.rtFileLetters) delete m.rtFileLetters[f.cpKey];
       (f.cpCards || []).forEach(function (id) { cardIds[id] = true; });
     });
     /* «забрал»: буква ретушёра у карточки; другая буква (забирает второй ретушёр) заменяется */

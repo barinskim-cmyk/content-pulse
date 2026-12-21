@@ -465,7 +465,7 @@ cpRenderShoots = (function (orig) {
   return function () {
     var r = orig.apply(this, arguments);
     var list = document.getElementById('cpShelfList'), key = CP.stageFilter;
-    if (!list || !cpCatalog() || CP.stageFor !== CP.archive || !CP_STAGE_SETTING[key] || !CP.shoots) return r;
+    if (!list || key === 'retouch' || !cpCatalog() || CP.stageFor !== CP.archive || !CP_STAGE_SETTING[key] || !CP.shoots) return r;
     var have = Object.create(null), paths = (CP.stagePaths || {})[key] || {};
     CP.shoots.forEach(function (d) { have[d.name.toLowerCase()] = true; });
     var q = document.getElementById('cpShelfSearch').value.trim().toLowerCase(), listed = Object.create(null);

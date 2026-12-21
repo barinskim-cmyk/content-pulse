@@ -158,7 +158,7 @@ function cpStagesOf(sum) {
 
 /** Записать сводку; папки съёмки берутся из обхода (он кэшируется на 5 минут). */
 function cpWriteSummary(shootPath, data, force, shootName) {
-  if (!CPDisk.hasProxy()) return Promise.resolve();
+  if (!CPDisk.hasProxy() || cpIsRetouchPath(shootPath)) return Promise.resolve();
   var name = shootName || shootPath.split('/').pop();
   return cpWalk(shootPath).then(function (files) { return files; }, function () { return null; }).then(function (files) {
     var str = cpSumEncode(cpShootSummary(data, cpArticleCodes(shootPath, name, files)));
@@ -284,13 +284,29 @@ function cpStageRecentApply() {
   });
 }
 
+function cpIsRetouchPath(path) {
+  var root = (CP.settings || {}).retouch;
+  return !!(root && cpCatalog() && path.indexOf(root + '/') === 0);
+}
+
+function cpStageShootName(name) {
+  return name.replace(/^(!|\d{1,2})_/, '').replace(/\s*\+\s*$/, '') || name;
+}
+
 function cpReadStage(key, archive, s, preview) {
   var root = s[CP_STAGE_SETTING[key]];
   if (!root || CPDisk.isReadyFolder(cpFolderBase(root))) return Promise.resolve([key, null]);
-  var known = {};
-  (CP.shoots || []).forEach(function (d) { known[d.name.toLowerCase()] = true; });
+  var known = new Set((CP.shoots || []).map(function (d) { return d.name.toLowerCase(); }));
   var shootLike = /^\d{4}-\d{2}-\d{2}_./;
-  var names = {}, where = {}, info = {}, top = [];
+  var names = Object.create(null), where = Object.create(null), info = {}, top = [];
+  var retouchFolders = key === 'retouch' && cpCatalog() ? new Map() : null;
+  var retouchGroups = new Set();
+  var addShoot = function (into, x, bare) {
+    var low = bare.toLowerCase();
+    into.names[low] = true;
+    (into.where[low] = into.where[low] || []).push(x.path);
+    into.info[x.path] = { props: x.custom_properties || {}, modified: x.modified || '' };
+  };
   /* «Сайт» читаем в том виде, как туда сдают сейчас (Маша, 10.11.2026: «структура шибанутая — дата /
      буква / номер / съёмка / партия; на время тестирования её сохраняем, программа должна уметь
      читать и её, и ту, которую хотим»): папка съёмки ищется на любом уровне до пятого. */
@@ -322,21 +338,27 @@ function cpReadStage(key, archive, s, preview) {
         (ds || []).forEach(function (x) {
           /* «!_» или «1_» спереди — очерёдность; « +» в конце — пометка, которую ставят руками на Диске
              (скриншот Маши 10.11.2026: «2026-10-14_SV_МОДЕЛЬ_ЖЕН_Andamane +») — это та же съёмка */
-          var bare = x.name.replace(/^(!|\d{1,2})_/, '').replace(/\s*\+\s*$/, '');
-          if (known[bare.toLowerCase()] || shootLike.test(bare)) {
-            into.names[bare.toLowerCase()] = true;
-            (into.where[bare.toLowerCase()] = into.where[bare.toLowerCase()] || []).push(x.path);
-            into.info[x.path] = { props: x.custom_properties || {}, modified: x.modified || '' };   /* метки папки (скачано из «Сайта» и т. п.) */
-          }
-          else if (x.name.charAt(0) !== '_') {
+          var bare = cpStageShootName(x.name);
+          if (x.name.charAt(0) === '_') return;
+          if (known.has(bare.toLowerCase()) || shootLike.test(bare)) {
+            addShoot(into, x, bare);
+            if (retouchFolders) {
+              var parent = cpParentDir(x.path);
+              while (retouchFolders.has(parent)) {
+                retouchGroups.add(parent);
+                parent = cpParentDir(parent);
+              }
+            }
+          } else {
+            if (retouchFolders) retouchFolders.set(x.path, x);
             /* «Сайт»: папки дат старше 7 дней каждый раз не перечитываем (Маша, 10.11) — берём запомненное, см. ниже */
             if (key === 'site' && !inOld && cpSiteDateName(x.name) && !fresh[x.path]) { oldDates.push({ x: x, depth: depth }); return; }
             next.push(x.path);
           }
         });
       });
-      if (preview && next.length) preview(into);
-    return level(next, depth + 1, into, inOld);
+      if (preview && next.length) preview(into, depth === 1 ? retouchFolders : null);
+      return level(next, depth + 1, into, inOld);
     });
   };
   var cur = { names: names, where: where, info: info };
@@ -377,15 +399,39 @@ function cpReadStage(key, archive, s, preview) {
     });
   };
   var roots = [root].concat(key === 'site' ? (s.siteMore || []) : []).filter(function (p) { return !CPDisk.isReadyFolder(cpFolderBase(p)); });
-  return level(roots, 1, cur, false).then(readOld).then(function () { return [key, names, where, info, top]; }, function (e) { return [key, 'fail', e]; });
+  return level(roots, 1, cur, false).then(readOld).then(function () {
+    /* В корне 03 и внутри групп включаем все соседние папки, даже без даты
+       и без исходников. Сами группы и подпапки съёмок второй раз не выводим. */
+    if (retouchFolders) retouchFolders.forEach(function (x) {
+      var parent = cpParentDir(x.path);
+      if (!retouchGroups.has(x.path) && (parent === root || retouchGroups.has(parent))) addShoot(cur, x, cpStageShootName(x.name));
+    });
+    return [key, names, where, info, top];
+  }, function (e) { return [key, 'fail', e]; });
 }
 
 /* Папки, уже найденные в 03, можно показать, пока читаются вложенные группы.
    До успешного конца обхода оставляем и папки из прошлой сверки. */
-function cpPreviewRetouch(archive, root, partial) {
+function cpPreviewRetouch(archive, root, partial, folders) {
   if (CP.archive !== archive || (CP.settings || {}).retouch !== root) return;
   var same = CP.stageFor === archive, changed = false;
-  var where = Object.assign({}, same && (CP.stagePaths || {}).retouch);
+  var where = Object.assign(Object.create(null), same && (CP.stagePaths || {}).retouch);
+  var names = Object.assign(Object.create(null), same && CP.stagePresence.retouch, partial.names);
+  var info = Object.assign({}, same && (CP.stageInfo || {}).retouch, partial.info);
+  /* Сразу после чтения корня показываем и папки без даты. Уже известные
+     группы повторно на экране не появляются, пока сверяются вложенные папки. */
+  if (folders && folders.size) {
+    var groups = new Set(Object.keys(info).map(function (p) { return p.slice(root.length + 1).split('/'); })
+      .filter(function (parts) { return parts.length > 1; }).map(function (parts) { return parts[0]; }));
+    folders.forEach(function (x) {
+      if (groups.has(x.name) || info[x.path]) return;
+      var low = cpStageShootName(x.name).toLowerCase();
+      where[low] = (where[low] || []).concat(x.path);
+      names[low] = true;
+      info[x.path] = { props: x.custom_properties || {}, modified: x.modified || '' };
+      changed = true;
+    });
+  }
   Object.keys(partial.where).forEach(function (low) {
     var previous = where[low] || [];
     var additions = partial.where[low].filter(function (path) { return previous.indexOf(path) === -1; });
@@ -395,8 +441,7 @@ function cpPreviewRetouch(archive, root, partial) {
     }
   });
   if (!changed) return;
-  cpApplyStage(archive, ['retouch', Object.assign({}, same && CP.stagePresence.retouch, partial.names),
-    where, Object.assign({}, same && (CP.stageInfo || {}).retouch, partial.info)], true);
+  cpApplyStage(archive, ['retouch', names, where, info], true);
 }
 
 function cpApplyStage(archive, result, partial) {
@@ -435,8 +480,8 @@ function cpScanRetouch(archive, settings) {
   var read = { archive: archive, root: root };
   _cpRetouchRead = read;
   _cpRetouchReadAt = Date.now();
-  read.promise = cpReadStage('retouch', archive, settings, function (partial) {
-    if (_cpRetouchRead === read) cpPreviewRetouch(archive, root, partial);
+  read.promise = cpReadStage('retouch', archive, settings, function (partial, folders) {
+    if (_cpRetouchRead === read) cpPreviewRetouch(archive, root, partial, folders);
   }).then(function (result) {
     if (_cpRetouchRead !== read) return;
     _cpRetouchRead = null;
@@ -520,7 +565,24 @@ function cpStageList() {
   });
 })();
 
-function cpRenderStageBar() {
+/* Строки съёмок, которые существуют только в папке ретуши. */
+function cpRetouchOnlyShoots(sources) {
+  if (!cpCatalog() || CP.stageFor !== CP.archive || !(CP.settings || {}).retouch || !CP.stagePresence.retouch) return [];
+  var known = new Set(sources.map(function (d) { return d.name.toLowerCase(); }));
+  var paths = (CP.stagePaths || {}).retouch || {}, info = (CP.stageInfo || {}).retouch || {};
+  return Object.keys(paths).filter(function (low) {
+    return !known.has(low) && CP.stagePresence.retouch[low] && paths[low].length;
+  }).map(function (low) {
+    var path = paths[low][0], folder = cpFolderBase(path);
+    var modified = paths[low].reduce(function (latest, p) {
+      var date = (info[p] || {}).modified || '';
+      return date > latest ? date : latest;
+    }, '');
+    return { path: path, name: cpStageShootName(folder), modified: modified, cpRetouchOnly: true };
+  });
+}
+
+function cpRenderStageBar(retouchOnly) {
   var box = document.getElementById('cpStages');
   if (!box) return;
   var hide = CP.settings && CP.settings.retouch;
@@ -533,6 +595,7 @@ function cpRenderStageBar() {
     var st = cpStagesFor(d);
     if (st) list.forEach(function (x) { if (x.key && st[x.key]) counts[x.key]++; });
   });
+  if (counts.retouch !== undefined) counts.retouch += (retouchOnly || cpRetouchOnlyShoots(shoots)).length;
   if (list.every(function (x) { return x.key !== CP.stageFilter; })) CP.stageFilter = '';
   box.innerHTML = list.map(function (s) {
     return '<button data-cp-stage="' + s.key + '"' + (CP.stageFilter === s.key ? ' class="cp-on"' : '') + '>' + cbEsc(s.label)
@@ -561,13 +624,17 @@ function cpArtBar(sum) {
 
 cpRenderShoots = (function (orig) {
   return function () {
-    var all = CP.shoots, f = CP.stageFilter;
-    if (f && all) {
-      CP.shoots = all.filter(function (d) { var st = cpStagesFor(d); return st && st[f]; });
+    /* CP.shoots всегда содержит только исходники, даже во время отрисовки 03. */
+    var all = CP.shoots || [], f = CP.stageFilter, retouchOnly = cpRetouchOnlyShoots(all);
+    var rows = f ? all.filter(function (d) { var st = cpStagesFor(d); return st && st[f]; }) : all;
+    if (f === 'retouch' && retouchOnly.length) {
+      rows = rows.concat(retouchOnly).sort(function (a, b) {
+        return String(b.modified || '').localeCompare(a.modified || '');
+      });
     }
-    try { orig.apply(this, arguments); } finally { CP.shoots = all; }
-    cpRenderStageBar();
-    if (f && all && !all.some(function (d) { var st = cpStagesFor(d); return st && st[f]; })) {
+    orig(rows);
+    cpRenderStageBar(retouchOnly);
+    if (f && !rows.length) {
       var pend = all.some(function (d) { return !cpSumOf(d) && !d.cpSumDone; });
       /* папки этапов этой витрины ещё не дочитаны — не «пусто», а «читаю» (Маша, 17.11.2026: «после
          обновления страницы ретушь не показывает» — показывала через минуту) */
@@ -579,7 +646,7 @@ cpRenderShoots = (function (orig) {
     }
     /* под названием съёмки — что в ней ждёт */
     var byPath = {};
-    (all || []).forEach(function (d) { byPath[d.path] = d; });
+    rows.forEach(function (d) { byPath[d.path] = d; });
     Array.prototype.forEach.call(document.querySelectorAll('#cpShelfList .cp-shoot'), function (b) {
       var d = byPath[b.getAttribute('data-path')];
       var sum = d && cpSumOf(d);
@@ -588,8 +655,9 @@ cpRenderShoots = (function (orig) {
       var parts = [];
       /* по папкам этапов (каталог) — где лежат артикулы, видно на полоске; здесь только отбор */
       var phys = d && typeof cpArtPhys === 'function' && cpArtPhys(d);
-      if (!sum) parts.push(d && d.cpSumDone ? '<span class="cp-todo-s">отбора нет</span>' : '<span class="cp-todo-w">считаю…</span>');
-      else {
+      if (!sum) {
+        if (d && !d.cpRetouchOnly) parts.push(d.cpSumDone ? '<span class="cp-todo-s">отбора нет</span>' : '<span class="cp-todo-w">считаю…</span>');
+      } else {
         if (sum.filled === 0) parts.push('<span class="cp-todo-s">отбора нет</span>');
         else if (sum.k[0]) parts.push('<span class="cp-todo-s">в отборе: ' + sum.k[0] + ' арт.</span>');
         if (!phys) {

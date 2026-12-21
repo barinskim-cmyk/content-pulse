@@ -761,6 +761,7 @@ cpUpdateStatusLine = (function (orig) {
 CP.openedHooks = CP.openedHooks || [];
 CP.openedHooks.push(function (path) {
   CP.mirror = null;
+  if (CP.shoot && CP.shoot.retouchOnly) return;
   var ready = typeof cpEnsureSettings === 'function' ? cpEnsureSettings() : Promise.resolve();
   /* Сверка идёт, когда файлы съёмки прочитаны (18.11.2026). Раньше условием было «файлы уже прочитаны»
      в сам момент открытия, а у съёмки с сохранённым отбором они в этот момент ещё читаются (кадры

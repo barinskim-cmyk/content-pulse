@@ -736,6 +736,103 @@ async function downloadReliabilityChecks(ctx, base) {
   await page.close();
 }
 
+async function retouchWithoutSourcesChecks(ctx, base) {
+  const page = await ctx.newPage(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const catalog = 'disk:/Витрина ретуши', retouch = catalog + '/03_РЕТУШЬ', source = catalog + '/01_ИСХОДНИКИ';
+  const nested = '2026-12-10_Предметка', manual = 'Ручная съёмка', matched = '2026-12-09_Модель';
+  const nestedPath = retouch + '/Партия/1_' + nested + ' +', manualPath = retouch + '/' + manual;
+  for (const dir of [catalog, source, source + '/' + matched, retouch, retouch + '/Партия', nestedPath,
+    manualPath, manualPath + '/012345', retouch + '/!_' + matched, retouch + '/_служебная',
+    retouch + '/ГОТОВО', retouch + '/ГОТОВО/2026-12-08_Старая']) DIRS.add(dir);
+  FILES.set(manualPath + '/012345/кадр.jpg', png(60, 40));
+  FILES.set(nestedPath + '/общий.jpg', png(60, 40));
+  await page.addInitScript(catalog => {
+    window.prevShelf = ['cp_archive', 'cp_catalog', 'cp_stage'].map(key => [key, localStorage.getItem(key)]);
+    localStorage.setItem('cp_archive', catalog);
+    localStorage.setItem('cp_catalog', catalog);
+    localStorage.setItem('cp_stage', 'retouch');
+  }, catalog);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.searchParams.get('path') === manualPath, async route => { await gate; await route.fallback(); });
+  await page.goto(base + '#access_token=TESTTOKEN&token_type=bearer');
+  const rows = page.locator('#cpShelfList .cp-shoot');
+  try {
+    await rows.filter({ hasText: manual }).waitFor({ timeout: 5000 });
+    check('папка без даты появляется до чтения вложенных папок', await page.evaluate(() => !(CP.stageReadFor || {}).retouch));
+  } finally { release(); }
+  await page.waitForFunction(() => CP.stageArtsFor === CP.archive && CP.stageReadFor?.retouch === CP.archive);
+  await page.evaluate(() => { CP.dict = cpParseDict('[Ретушёры: один]\nY\nK'); });
+  const names = await rows.evaluateAll(items => items.map(row => row.dataset.name).sort());
+  check('Ретушь показывает съёмки без исходников как обычные строки, без дублей и служебных папок',
+    names.join() === [nested, manual, matched].sort().join() && !await page.locator('#cpShelfList .cp-rt-note').count()
+    && await page.locator('[data-cp-stage="retouch"] small').textContent() === '3', names.join());
+  check('у обычной съёмки сохраняется связь с исходниками, у ручной посчитаны артикулы в 03',
+    await rows.filter({ hasText: matched }).getAttribute('data-path') === source + '/' + matched
+    && /03_РЕТУШЬ 1/.test(await rows.filter({ hasText: manual }).textContent()));
+  await page.locator('#cpStages [data-cp-stage=""]').click();
+  check('папки только из Ретуши не попадают в Исходники', await rows.count() === 1 && await rows.first().getAttribute('data-name') === matched);
+  await page.locator('#cpStages [data-cp-stage="retouch"]').click();
+  await page.locator('#cpShelfSearch').fill('ручная');
+  check('поиск в Ретуши находит папку без исходников', await rows.count() === 1 && await rows.first().getAttribute('data-path') === manualPath);
+  await rows.first().click();
+  await page.waitForFunction(() => CP.sel && !CP.sel.loading);
+  const panel = await page.evaluate(() => ({
+    key: CP.sel.stage,
+    files: CP.sel.stageFiles.flatMap(group => group.files.map(file => file.path)),
+    download: !!document.querySelector('#cpPanel [data-cp-stdl]')
+  }));
+  check('панель съёмки без исходников показывает файлы папки 03 и действие скачивания',
+    panel.key === 'retouch' && panel.files.join() === manualPath + '/012345/кадр.jpg' && panel.download, JSON.stringify(panel));
+  await page.click('#cpPanel [data-cp-p="open"]');
+  await page.locator('[data-cp-stage-code="012345"]').waitFor();
+  check('открытие из 03 не создаёт отбор и вкладку отсутствующих исходников',
+    !await page.locator('[data-cp-shoot-stage="source"]').count() && !FILES.has(manualPath + '/_contentpulse.json')
+    && await page.evaluate(() => CP_SHOOT_VIEW.key === 'retouch' && !CP.files.length && !App.photos.length));
+  async function assignAndDownload() {
+    await page.locator('[data-cp-stage-check]').check();
+    await page.click('[data-cp-stage-letter="K"]');
+    await page.waitForSelector('[data-cp-stage-letter="K"][aria-pressed="true"]');
+    await page.click('[data-cp-stage-download]');
+    await page.waitForFunction(() => Object.values(cpMeta().rtdl || {}).some(x => x.l === 'K') && !CP_SHOOT_VIEW.working && !CP_SHOOT_VIEW.loading);
+  }
+  await assignAndDownload();
+  check('буква и скачивание без исходников работают на Диске и в ZIP',
+    DIRS.has(manualPath + '/K_012345') && latestZip(manual).join() === manual + '/K_012345/кадр.jpg'
+    && FILES.has(manualPath + '/_contentpulse.json') && !DIRS.has(source + '/' + manual), latestZip(manual).join());
+  await page.evaluate(() => cpShowShelf());
+  await page.locator('#cpShelfSearch').fill('');
+  await page.evaluate(() => { CP.dict = []; });
+  await rows.filter({ hasText: manual }).click();
+  await page.waitForFunction(() => CP.sel && !CP.sel.loading);
+  check('без словаря видна сохранённая отметка скачивания, новые буквы не предлагаются',
+    await page.evaluate(() => CP.sel.stageFiles[0].files[0].cpTook?.l === 'K' && !document.querySelector('[data-cp-swho]')));
+  await page.evaluate(() => { CP.dict = cpParseDict('[Ретушёры: один]\nY\nK'); });
+  await rows.filter({ hasText: nested }).dblclick();
+  await page.waitForFunction(path => CP.shoot?.path === path && CP_SHOOT_VIEW.cards?.length === 1, nestedPath);
+  await assignAndDownload();
+  check('во вложенной съёмке без папок артикулов можно назначить букву и скачать отдельные файлы',
+    latestZip(nested).join() === nested + '/общий.jpg' && !DIRS.has(source + '/' + nested), latestZip(nested).join());
+  DIRS.delete(source + '/' + matched);
+  await page.evaluate(async () => { await cpLoadShoots(); await cpScanRetouch(CP.archive, CP.settings); });
+  check('с пустой папкой исходников все три съёмки остаются в Ретуши',
+    await rows.count() === 3 && await page.evaluate(() => CP.shoots.length === 0) && !await page.locator('#cpShelfList .cp-empty').count());
+  const extra = retouch + '/Партия/Досъёмка';
+  DIRS.add(extra);
+  DIRS.add(extra + '/012346');
+  await page.evaluate(() => cpScanRetouch(CP.archive, CP.settings));
+  check('в группе видна и новая съёмка без даты рядом с датированной, артикул остаётся внутри',
+    await rows.count() === 4 && await rows.filter({ hasText: 'Досъёмка' }).getAttribute('data-path') === extra);
+  DIRS.delete(extra + '/012346');
+  DIRS.delete(extra);
+  await page.evaluate(() => cpScanRetouch(CP.archive, CP.settings));
+  check('после удаления с Диска строка пропадает из общего списка', await rows.count() === 3);
+  check('съёмки без исходников открываются без ошибок браузера', !errors.length, errors.join(' | '));
+  await page.evaluate(() => window.prevShelf.forEach(([key, value]) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value)));
+  await page.close();
+}
+
 async function stageWorkflowChecks(ctx, base) {
   const page = await ctx.newPage(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -1231,6 +1328,7 @@ async function articleFolderChecks(ctx, base) {
     await retouchTransferChecks(ctx, base);
     await retouchLookChecks(ctx, base);
     await stageWorkflowChecks(ctx, base);
+    await retouchWithoutSourcesChecks(ctx, base);
     await articleFolderChecks(ctx, base);
     await browser.close(); srv.close();
     process.exit(results.some(r => !r[1]) ? 1 : 0);
@@ -3076,15 +3174,15 @@ async function articleFolderChecks(ctx, base) {
         await cpScanStages(); await cpCountStageArts();
         const was = CP.stageFilter;
         CP.stageFilter = 'retouch'; cpRenderShoots();
-        const note = (document.querySelector('#cpShelfList .cp-rt-note') || {}).textContent || '';
+        const names = [...document.querySelectorAll('#cpShelfList .cp-shoot')].map(row => row.dataset.name);
         const row = document.querySelector('#cpShelfList .cp-shoot[data-name="2026-11-06_SV_КАТ"]');
         CP.stageFilter = was; cpRenderShoots();
-        return { note, leg: row && row.textContent };
+        return { names, leg: row && row.textContent };
       });
       DIRS.delete(K + '/03_РЕТУШЬ/2026-10-01_SV_НЕТ_В_ИСХОДНИКАХ');
       DIRS.delete(K + '/03_РЕТУШЬ/Без даты');
       check('в ретуши видны сданная съёмка и папка без пары в исходниках',
-        /2026-10-01_SV_НЕТ_В_ИСХОДНИКАХ/.test(rn.note) && /Без даты/.test(rn.note) && /03_РЕТУШЬ: всё сдано/.test(rn.leg || ''), JSON.stringify(rn));
+        rn.names.includes('2026-10-01_SV_НЕТ_В_ИСХОДНИКАХ') && rn.names.includes('Без даты') && /03_РЕТУШЬ: всё сдано/.test(rn.leg || ''), JSON.stringify(rn));
       /* старые даты второй раз с Диска не читаются — взяты из запомненного (списки их папок «не отдаются») */
       LIST_FAIL = /04_САЙТ\/0[23]\.10\.26\//;
       const s2 = await siteNow();
@@ -4602,6 +4700,7 @@ async function articleFolderChecks(ctx, base) {
   await retouchTransferChecks(ctx, base);
   await retouchLookChecks(ctx, base);
   await stageWorkflowChecks(ctx, base);
+  await retouchWithoutSourcesChecks(ctx, base);
   await articleFolderChecks(ctx, base);
   await retouchBrakChecks(ctx, base);
   await browser.close(); srv.close();

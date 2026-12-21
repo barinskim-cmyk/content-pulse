@@ -540,6 +540,7 @@ function cpRenderShootStageTabs() {
   if (!CP.shoot) return;
   var labels = Object.fromEntries(cpStageList().map(function (stage) { return [stage.key, stage.label]; }));
   bar.innerHTML = Object.keys(CP_SHOOT_STAGE_LABELS).filter(function (key) {
+    if (CP.shoot.retouchOnly && key === 'source') return false;
     return key === 'source' || cpShootStageRoot(key);
   }).map(function (key) {
     var active = key === CP_SHOOT_VIEW.key;
@@ -575,6 +576,12 @@ function cpShowShootStage(key, refresh, opening, quiet) {
   var fixed = key === 'retouch' && !((CP.settings || {}).retouch);
   var scan = function (path) { return cpFindShootIn(path, shoot.name, key === 'site' ? 6 : key === 'review' ? 4 : 3, true); };
   var indexed = (!refresh || quiet) && CP.stageFor === CP.archive && ((CP.stagePaths || {})[key] || {})[low];
+  /* Для папки без исходников точный путь уже известен. После назначения буквы
+     перечитываем её файлы, не разыскивая одноимённые подпапки по всему этапу. */
+  if (key === 'retouch' && shoot.retouchOnly) {
+    var known = (CP.stagePaths || {}).retouch?.[low];
+    indexed = known && known.includes(shoot.path) ? known : [shoot.path];
+  }
   if (quiet && (!indexed || !indexed.length)) indexed = previous.roots;
   var find = indexed && indexed.length ? Promise.resolve(indexed.map(function (path) { return { path: path }; }))
     : fixed ? Promise.resolve([{ path: root }]) : key === 'site' && (CP.settings.siteMore || []).length
@@ -590,9 +597,9 @@ function cpShowShootStage(key, refresh, opening, quiet) {
   }).then(function (stageFiles) {
     if (!stillHere()) return;
     var sel = { path: shoot.path, name: shoot.name, stage: stageKey, stageFiles: stageFiles, data: cbProjectData() };
-    cpStageTagIndex(sel);
+    var letters = cpStageTagIndex(sel);
     mode.stageFiles = stageFiles;
-    var letters = cpRetoucherTags(), type = cpShootType(shoot.name), cards = new Map(), seen = new Set();
+    var type = cpShootType(shoot.name), cards = new Map(), seen = new Set();
     var model = type && type.roles.some(function (role) { return role === 'лук' || role === 'образ'; });
     function cardFor(article, parent, code) {
       var dir = article ? cpParentDir('/' + parent).slice(1) : parent;
@@ -631,7 +638,7 @@ function cpShowShootStage(key, refresh, opening, quiet) {
         mode.files.push(meta);
         card.files.push(meta);
         if (!article || key !== 'retouch') {
-          if (file.cpTook && file.cpTook.l) card.tags.add(file.cpTook.l);
+          if (file.cpTook && file.cpTook.l && !shoot.retouchOnly) card.tags.add(file.cpTook.l);
           (file.cpTags || []).filter(function (tag) { return letters.indexOf(tag) !== -1; }).forEach(function (tag) { card.tags.add(tag); });
         }
         if (file.cpStageStatus) card.statuses.add(file.cpStageStatus);
@@ -846,7 +853,13 @@ function cpSetShootStageLetter(tag) {
     cards.forEach(function (card) {
       if (moves.some(function (move) { return move.card === card && result.ok.indexOf(move) === -1; })) return;
       var source = cpShootStageSources(card);
-      if (!source.length && !card.dirs.size) return;
+      if (!source.length && !card.dirs.size) {
+        if (!shoot.retouchOnly) return;
+        var assigned = m.rtFileLetters = m.rtFileLetters || {};
+        card.files.forEach(function (item) {
+          assigned[item.file.cpKey] = { l: letter, rid: cpRidShort(item.file) };
+        });
+      }
       cpRtSetCards(source, letter, letters);
       if (card.code && mode.cards.filter(function (c) { return c.code === card.code; }).length === 1) {
         (m.rtLetter = m.rtLetter || {})[card.code] = { l: letter, ts: ts };

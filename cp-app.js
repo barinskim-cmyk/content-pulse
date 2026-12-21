@@ -21,7 +21,7 @@ var CP_SHOW_DL = false;
 
 /* Номер версии: каждая правка — новая версия (tools/release.py, CHANGELOG.md).
    Виден на витрине под названием — по нему понятно, куда откатываться. */
-var CP_VERSION = '2.0.140';
+var CP_VERSION = '2.0.141';
 
 var CP_CONFIG = {
   /* ClientID приложения на oauth.yandex.ru (не секрет). */
@@ -392,13 +392,14 @@ function cpFmtDate(iso) {
   return d.toLocaleDateString('ru-RU') + ' ' + d.toLocaleTimeString('ru-RU').slice(0, 5);
 }
 
-function cpRenderShoots() {
+function cpRenderShoots(shoots) {
+  shoots = shoots || CP.shoots || [];
   var q = document.getElementById('cpShelfSearch').value.trim().toLowerCase();
   var list = document.getElementById('cpShelfList');
   var hide = CP.settings && CP.settings.retouch;   /* папка ретуши внутри архива — не съёмка */
-  var items = CP.shoots.filter(function (d) { return d.path !== hide && (!q || d.name.toLowerCase().indexOf(q) !== -1); });
+  var items = shoots.filter(function (d) { return d.path !== hide && (!q || d.name.toLowerCase().indexOf(q) !== -1); });
   if (!items.length) {
-    list.innerHTML = '<div class="cp-empty">' + (CP.shoots.length ? 'Ничего не найдено' : 'В архиве пока нет папок съёмок') + '</div>';
+    list.innerHTML = '<div class="cp-empty">' + (shoots.length ? 'Ничего не найдено' : 'В архиве пока нет папок съёмок') + '</div>';
     return;
   }
   list.innerHTML = items.map(function (d) {
@@ -420,7 +421,7 @@ document.getElementById('cpShelfList').addEventListener('click', function (e) {
   if (typeof cpSelectShoot === 'function') { cpSelectShoot(b.getAttribute('data-path'), b.getAttribute('data-name'), b.getAttribute('data-mod')); return; }
   cpOpenShoot(b.getAttribute('data-path'), b.getAttribute('data-name'));
 });
-document.getElementById('cpShelfSearch').oninput = cpRenderShoots;
+document.getElementById('cpShelfSearch').oninput = function () { cpRenderShoots(); };
 document.getElementById('cpShelfRefresh').onclick = cpLoadShoots;
 /* Открыта съёмка, а витрина переходит в другую папку (другой архив или каталог — переключатель
    папок, 2.0.84). Папки этапов (02–05) берутся из настроек папки, открытой на витрине, поэтому
@@ -526,9 +527,11 @@ function cpOpenShoot(path, name, stage) {
 function cpOpenShootNow(path, name, stage) {
   if (window.cpDiagnostics) cpDiagnostics.stage('shoot');
   cbBusyShow('Открываю съёмку ' + name + ': читаю сохранённый отбор...', 0.1);
-  /* обход папок идёт параллельно с чтением отбора (или уже идёт с витрины) */
-  var walk = cpWalk(path);
-  walk.catch(function () { });
+  /* У съёмки без исходников состояние хранится в 03. Её файлы читает сам этап,
+     автосборка отбора из них не нужна. */
+  var retouchOnly = cpIsRetouchPath(path);
+  if (retouchOnly) stage = 'retouch';
+  else cpWalk(path).catch(function () { });
   /* Отбор не прочитался — всё равно показываем кадры, но не сохраняем,
      чтобы не затереть чужую работу пустым отбором. */
   var stateError = null;
@@ -538,7 +541,7 @@ function cpOpenShootNow(path, name, stage) {
     if (window.console) console.error('[CP] отбор не прочитался', path, e && (e.body || e.message), e);
     return { data: null, rev: null };
   }).then(function (st) {
-    CP.shoot = { path: path, name: name };
+    CP.shoot = { path: path, name: name, retouchOnly: retouchOnly };
     CP.rev = st.rev;
     CP.readOnly = !!stateError;
     CP.base = cpClone(st.data) || null;
@@ -579,6 +582,7 @@ function cpOpenShootNow(path, name, stage) {
       /* модули узнают, что съёмка открыта (фильтр по отмеченным папкам — cp-deliver.js) */
       (CP.openedHooks || []).forEach(function (f) { try { f(path, stage); } catch (e) { if (window.console) console.error('[CP]', e); } });
     }
+    if (retouchOnly) return opened(0);
     /* Съёмку уже открывали: кадры известны из отбора — показываем сразу,
        новые файлы досчитываются в фоне. Новую съёмку ждём целиком. */
     if (cpPhotoCount()) {
@@ -667,6 +671,7 @@ function cpWalkAll(path, fresh) {
 
 function cpSyncPhotos(initial) {
   var shoot = CP.shoot;
+  if (shoot.retouchOnly) return Promise.resolve(0);
   return cpWalk(shoot.path, !initial).then(function (files) {
     if (CP.shoot !== shoot) return 0;
     CP.files = files;
