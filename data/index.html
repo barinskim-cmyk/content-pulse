@@ -42,7 +42,7 @@ frame.addEventListener('load',()=>{
     if (w.CP?.shoots && w.CP?.catalogList && w.CP?.user || Date.now()-t0 > 15000) {
       cleanup();
       const script=doc.createElement('script');
-      script.src=new URL('./content-pulse-data.user.js?v=1.2.0',location.href).href;
+      script.src=new URL('./content-pulse-data.user.js?v=1.2.1',location.href).href;
       script.dataset.open='true';
       script.onerror=fail;
       script.onload=()=>{

@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Content Pulse · Данные
-// @version      1.2.0
+// @version      1.2.1
 // @match        https://barinskim-cmyk.github.io/content-pulse/*
 // @run-at       document-idle
 // @grant        none
@@ -1925,7 +1925,10 @@ async function reviewLog(api) {
           connected=true;
           if (pinned(saved.link.endpoint) && usable(saved.link.signer)) signer=saved.link.signer;
           else problem='Подключите журнал заново';
-        } else local=unpack(saved.entries);
+        }
+        // После подключения личные записи по-прежнему лежат рядом с ключом.
+        // get() использует только активный журнал, переноса при входе нет.
+        local=unpack(saved.entries);
       }
     } catch { storage=null; }
   }
@@ -2052,10 +2055,11 @@ async function reviewLog(api) {
       remote=entries;
       if (storage) {
         try {
-          await access(record=>{
+          const saved=await access(record=>{
             record.link={endpoint:reviewEndpoint,signer};
             return true;
           });
+          local=unpack(saved.entries);
         } catch { storage=null; }
       }
       return true;
@@ -2068,6 +2072,10 @@ async function reviewLog(api) {
         ready=false;
         remote=await request(signer,'list');
         ready=true;
+        if (storage) {
+          try { local=unpack((await access()).entries); }
+          catch { local=new Map(); problem='Не удалось прочитать личные решения'; }
+        }
       } else if (storage) {
         local=unpack((await access()).entries);
       }
@@ -2112,6 +2120,65 @@ async function reviewLog(api) {
       return true;
     });
   }
+  const canShare=()=>linked();
+  function localPending() {
+    if (demo || !current() || (connected && (!ready || !canShare()))) return 0;
+    let count=0;
+    for (const [key,entry] of local) if (entry.choice!=='reset' && !remote.has(key)) count++;
+    return count;
+  }
+  // Только по явному действию. Каждая запись создаётся с ожидаемой версией 0.
+  // Сброс в облаке тоже занимает ключ. После обрыва следующий запуск перечитает
+  // общий журнал и пропустит все уже принятые сервером решения.
+  async function sharePending() {
+    if (!canShare()) return false;
+    return run(async()=>{
+      if (!ready) { problem='Сначала обновите общий журнал';return false; }
+      // Фиксируем уже показанный набор до первого ожидания. Вторая вкладка
+      // не может незаметно добавить, сбросить или изменить переносимое решение.
+      const offered=local;
+      const pending=[...offered].filter(([key,entry])=>entry.choice!=='reset' && !remote.has(key));
+      if (!pending.length) return true;
+      async function unchanged() {
+        if (!storage) return true;
+        try { local=unpack((await access()).entries); }
+        catch { problem='Не удалось проверить личные решения. Перенос остановлен';return false; }
+        if (local.size!==offered.size || [...offered].some(([key,entry])=>{
+          const next=local.get(key);
+          return next?.version!==entry.version || next.choice!==entry.choice || next.at!==entry.at;
+        })) {
+          problem='Личное решение изменено. Проверьте список и повторите перенос';
+          return false;
+        }
+        return true;
+      }
+      function accept(next) {
+        check(canShare());
+        // Неполный ответ не должен превращать занятый ключ в свободный.
+        for (const [key,old] of remote) {
+          const entry=next.get(key);
+          check(entry && (entry.version>old.version || (entry.version===old.version && entry.choice===old.choice)));
+        }
+        remote=next;
+        ready=true;
+      }
+      if (!await unchanged() || !canShare()) return false;
+      accept(await request(signer,'list'));
+      for (const [key,{choice}] of pending) {
+        if (remote.has(key)) continue;
+        if (!await unchanged() || !canShare()) return false;
+        const next=await request(signer,'set',{key,choice,version:0});
+        if (!next) {
+          accept(await request(signer,'list'));
+          problem='Общий журнал изменён. Проверьте список и повторите перенос';
+          return false;
+        }
+        check(next.get(key)?.version===1 && next.get(key).choice===choice);
+        accept(next);
+      }
+      return true;
+    });
+  }
   function active() { return current() ? (connected ? (ready ? remote : null) : local) : null; }
   function get(key) {
     const record=active()?.get(keyOf(key));
@@ -2139,7 +2206,7 @@ async function reviewLog(api) {
     remote.clear();
     local.clear();
   }
-  const log={connect,sync,set,get,any,status,close,connected:linked,trashHistory,...historyAPI(scope,true)};
+  const log={connect,sync,set,get,any,localPending,sharePending,status,close,connected:linked,trashHistory,...historyAPI(scope,true)};
   if (!demo && catalog==='disk:/КАТАЛОГ') log.seed=seed;
   return log;
 }
@@ -3398,7 +3465,8 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     saved:['С решением',decided]
   };
   tools.innerHTML=`<span data-rv-status role="status">Открываю журнал…</span>
-    <div><button data-rv-sync hidden>Обновить решения</button>
+    <div><button data-rv-share hidden>Добавить личные решения в общий журнал</button>
+    <button data-rv-sync hidden>Обновить решения</button>
     <button data-rv-connect hidden>Подключить журнал</button>
     <input data-rv-file type="file" accept=".json,application/json" hidden></div>`;
   host.innerHTML=`<div class="rv-bar"><div data-filters></div>
@@ -3412,6 +3480,11 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   const status=()=>{
     t('[data-rv-status]').textContent=hint || log?.status() || 'Открываю журнал…';
     t('[data-rv-connect]').hidden=demo || !log || log.connected();
+    const share=t('[data-rv-share]');
+    const pending=log?.connected() ? log.localPending?.() : 0;
+    share.hidden=demo || !pending;
+    share.disabled=saving || share.hidden;
+    if(pending) share.textContent='Добавить личные решения в общий журнал · '+pending;
     t('[data-rv-sync]').hidden=demo || !log || mode!=='review';
     t('[data-rv-sync]').disabled=t('[data-rv-connect]').disabled=saving;
   };
@@ -3463,6 +3536,18 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     },true);
   };
   t('[data-rv-sync]').onclick=()=>action(()=>log.sync());
+  t('[data-rv-share]').onclick=()=>{
+    if (!alive() || saving || !log?.connected()) return;
+    const count=log.localPending();
+    if (!count || !window.confirm('Добавить личные решения в общий журнал ('+count+')? Их увидят все, у кого есть доступ к этому журналу. Уже принятые общие решения останутся прежними.')) return;
+    action(async()=>{
+      hint='Добавляю личные решения в общий журнал…';
+      status();
+      const ok=await log.sharePending();
+      hint=ok?'Общий журнал · личные решения добавлены':'';
+      return ok;
+    });
+  };
   function stats(c) {
     const {left,right}=c.data, n=Math.max(left.length,right.length);
     c.match=pairReviewFrames(left,right);
