@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Content Pulse · Данные
-// @version      1.0.0
+// @version      1.0.1
 // @match        https://barinskim-cmyk.github.io/content-pulse/*
 // @run-at       document-idle
 // @grant        none
@@ -57,7 +57,7 @@ function inPeriod(row, f) {
 }
 function matches(row, f) {
   if (!inPeriod(row, f) || (f.type && row.type !== f.type)) return false;
-  if (f.stage && !(row.counts[f.stage] || row.status === f.stage ||
+  if (f.stage && !(row.counts[f.stage] || row.preview?.[f.stage] || row.status === f.stage ||
     (f.stage === 'active' && row.active) || (f.stage === 'finished' && row.finished))) return false;
   return !f.q || row.id.includes(f.q) || row.items.some(item => norm(item.code).includes(f.q));
 }
@@ -145,9 +145,17 @@ function finish(row, items) {
 }
 function totals(rows) {
   const t = { total: rows.length, active: 0, finished: 0, pending: 0, errors: 0, cards: 0, n: 0, empty: 0,
+    estimates: { rows:0, n:0, source:0, approval:0, retouch:0, review:0, reject:0 },
     stages: Object.fromEntries(stageKeys.map(k => [k, 0])) };
   for (const row of rows) {
-    if (row.status === 'pending') { t.pending++; continue; }
+    if (row.status === 'pending') {
+      t.pending++;
+      if (row.preview) {
+        t.estimates.rows++;
+        for (const key of ['n','source','approval','retouch','review','reject']) t.estimates[key] += row.preview[key] || 0;
+      }
+      continue;
+    }
     if (row.status === 'error') { t.errors++; continue; }
     if (row.status === 'empty') t.empty++;
     if (row.active) t.active++;
@@ -170,14 +178,37 @@ function catalogAPI(fresh) {
     .map(d => ({ path: d.path, role: window.cpCatRoleOf(d.name) }))
     .filter(x => ['archive', 'source', 'approval', 'retouch', 'review', 'site'].includes(x.role));
   const letters = window.cpRetoucherTags();
+  // Видимый отчёт использует общую очередь и её ограничение при 429. Не держим
+  // его за всем фоновым архивом (3). У открытой ретуши остаётся приоритет 0.
+  let closed = false;
+  const request = fn => disk.bg(1, () => {
+    if (closed || !current()) throw stopped;
+    return fn();
+  });
   return {
     catalog, roots, current, letters,
-    async list(path) { return disk.listDir(path, null, 3); },
-    async state(path) {
-      return (await disk.bg(3, () => {
-        if (!current()) throw stopped;
-        return disk.readState(path);
-      })).data;
+    close() { closed = true; },
+    slow: () => !!disk.bgStat?.().slow,
+    snapshot({role, path}) {
+      const dirs = role === 'source' ? cp.shoots : cp.archRoot === path ? cp.archShoots : [];
+      return (dirs || []).filter(d => d.path?.slice(0, d.path.lastIndexOf('/')) === path);
+    },
+    list(path) { return request(() => disk.listDir(path, null)); },
+    state(path) {
+      // Наличие файла уже проверено списком папки. Для отчёта версия записи не нужна.
+      return request(async () => {
+        let timer;
+        try {
+          const read = disk.hasProxy?.() && disk.proxyFile
+            ? disk.proxyFile(path+'/_contentpulse.json').then(blob => blob.text()).then(JSON.parse)
+            : disk.readState(path).then(result => result.data);
+          const data = await Promise.race([read, new Promise((_, reject) => {
+            timer = setTimeout(()=>reject(new Error('Нет ответа при чтении карточек')), 25000);
+          })]);
+          if (!data || typeof data !== 'object') throw new Error('Пустой отбор');
+          return data;
+        } finally { clearTimeout(timer); }
+      });
     },
     parse(name, folder) {
       const match = /^([a-zа-яё]{1,3})_(.+)$/i.exec(folder);
@@ -205,38 +236,64 @@ function catalogAPI(fresh) {
   };
 }
 const leaf = path => path.split('/').pop();
-const skip = name => /^[._]/.test(name) || /^(?:(?:\d{1,2})[_. -]+)?готово$/i.test(name.trim());
+const readyName = name => /^(?:(?:\d{1,2})[_. -]+)?готово$/i.test(name.trim());
+const skip = name => /^[._]/.test(name) || readyName(name);
 const folders = entries => entries.filter(x => x.type === 'dir' && !skip(x.name));
 const media = item => item.type === 'file' && !/^[._]/.test(item.name) && item.size !== 0 &&
   (/^(image|video)\//.test(item.mime_type || '') || /\.(?:jpg|jpeg|png|tiff?|webp|heic|gif|psd|avif|bmp|mp4|mov|avi|mkv|m4v|webm)$/i.test(item.name));
 const rootText = { source: 'Исходники', archive: 'Архив', approval: 'Согласование', retouch: 'Ретушь',
   review: 'Проверка', site: 'Сайт', ready: 'Архив · Готово', reject: 'Архив · Брак' };
 const stopped = Symbol('closed');
+// k в cp_sum v5 содержит семь взаимоисключающих счётчиков. Отметка о выдаче
+// не подтверждает наличие фотографий. Используем её только в оценке общего числа.
+function savedCounts(value) {
+  if (typeof value !== 'string' || !value.startsWith('v5;')) return null;
+  const match = /;k=(\d+(?:,\d+){6})(?:;|$)/.exec(value);
+  if (!match) return null;
+  const [source,approval,retouch,assigned,review,marked,reject] = match[1].split(',').map(Number);
+  const n = source+approval+retouch+assigned+review+marked+reject;
+  if (!Number.isSafeInteger(n) || !n) return null;
+  return { n, source, approval, retouch:retouch+assigned, review, marked, reject };
+}
 function catalogReader(api, changed, priority) {
-  const rows = new Map(), warnings = new Set(), cache = new Map();
+  const rows = new Map(), warnings = new Set(), cache = new Map(), work = new WeakMap();
+  const progress = { folders:0, cards:0, last:Date.now() };
+  const history = [];
+  let readingHistory = false;
+  function tick(key) { progress[key]++; progress.last = Date.now(); changed(); }
   let canceled = false, phase = 'Ищу съёмки';
   function check() { if (canceled || !api.current()) throw stopped; }
   async function list(path) {
     check();
     if (!cache.has(path)) {
       // Храним только имена и пути. Ссылки на фото и сами файлы для таблицы не нужны.
-      const read = api.list(path).then(entries => entries.map(({ name, type, path, size, mime_type, custom_properties }) => {
-        const tally = /(?:^|;)k=([\d,]+)/.exec(custom_properties?.cp_sum || '');
-        const expected = tally ? tally[1].split(',').reduce((n,x)=>n+Number(x), 0) : 0;
-        return { name, type, path, size, mime_type, expected, downloaded:custom_properties?.cp_dl };
-      }));
+      const read = api.list(path).then(entries => {
+        check();
+        tick('folders');
+        return entries.map(({ name, type, path, size, mime_type, custom_properties }) =>
+          ({name, type, path, size, mime_type, summary:savedCounts(custom_properties?.cp_sum), downloaded:custom_properties?.cp_dl}));
+      });
       cache.set(path, read);
     }
     const items = await cache.get(path);
     check();
     return items;
   }
-  function add(role, path) {
+  function add(role, path, summary) {
     const name = shootName(leaf(path)), id = norm(name);
     if (!name || skip(name)) return;
     if (!rows.has(id)) rows.set(id, makeRow(name));
     const row = rows.get(id);
-    if (!row.roots.some(r => r.path === path && r.role === role)) row.roots.push({ role, path });
+    if (!row.roots.some(r => r.path === path && r.role === role)) {
+      row.roots.push({ role, path });
+      if (readingHistory && row.status !== 'pending') {
+        row.status = 'pending';
+        row.finished = row.active = false;
+        row.preview = row.items.length ? {n:row.items.length} : null;
+        row.counts = {};
+      }
+    }
+    if (summary && (!row.preview || summary.n > row.preview.n)) row.preview = summary;
     return row;
   }
   function safeIndex(role, path) {
@@ -250,40 +307,63 @@ function catalogReader(api, changed, priority) {
   function group(name) {
     return /^(?:\d{1,2}\.\d{1,2}(?:\.\d{2,4})?|\d{4}[-.]\d{1,2}[-.]\d{1,2}|[a-zа-яё]{1,3}(?:[_ -]\d+)?|(?:дроп[_ -]?)?\d+)$/i.test(name);
   }
-  async function discover(root) {
-    const { role, path } = root;
-    const paths = api.indexed(root);
+  async function pool(queue, width, visit) {
+    async function worker() {
+      while (queue.length) {
+        check();
+        await visit(queue.shift());
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(width,queue.length)}, worker));
+  }
+  async function discover(roots) {
     const unknownNames = [...rows.values()].some(r => !r.day && !r.roots.some(x => x.role==='source'));
-    // Витрина может не связать недатированную съёмку из 03 с её сдачей без пары в 01.
-    if (paths && (role === 'retouch' || !unknownNames)) { paths.forEach(p => add(role, p)); return; }
-    const tree = async (parent, depth) => {
-      const children = folders(await safeIndex(role, parent));
-      for (const dir of children) {
-        const name = shootName(dir.name);
-        if (rows.has(norm(name)) || (shootDay(name) && !group(name))) { add(role, dir.path); continue; }
-        if (depth >= 7) { warnings.add(rootText[role]); continue; }
-        if (role === 'retouch' || role === 'approval') {
-          const nested = folders(await safeIndex(role, dir.path));
-          const hasShoots = nested.some(x => rows.has(norm(shootName(x.name))) || shootDay(shootName(x.name)));
-          if (hasShoots) await tree(dir.path, depth + 1);
-          else add(role, dir.path);
-        } else if (group(dir.name) && !api.parse('',dir.name).code) {
-          await tree(dir.path, depth + 1);
-        } else if (!api.parse('', dir.name).code) {
-          const nested = folders(await safeIndex(role, dir.path));
-          if (nested.some(x => shootDay(shootName(x.name)) || rows.has(norm(shootName(x.name))))) await tree(dir.path, depth + 1);
-          else add(role, dir.path);
+    let level = [];
+    for (const root of roots) {
+      if (!readingHistory && root.role === 'site') {
+        // Витрина отбрасывает «Готово» на любом этапе. У 05 это история сдач.
+        // Обход истории выполняется отдельно, после выдачи текущих результатов.
+        for (const dir of await safeIndex('site',root.path)) {
+          if (dir.type === 'dir' && readyName(dir.name)) history.push({role:'site',path:dir.path});
         }
       }
-    };
-    await tree(path, 0);
+      // У отдельной съёмки из 03 без даты на витрине может не быть пары в 04 и 05.
+      const paths = readingHistory ? null : api.indexed(root);
+      if (paths && (root.role === 'retouch' || !unknownNames)) paths.forEach(p => add(root.role, p));
+      else level.push(root);
+    }
+    // Два места для соседних веток. Третье оставляем выбранной съёмке.
+    for (let depth=0; level.length; depth++) {
+      const next = [];
+      await pool(level, 2, async ({role,path,probe}) => {
+        const children = folders(await safeIndex(role,path));
+        if (probe && !children.some(x => rows.has(norm(shootName(x.name))) || shootDay(shootName(x.name)))) {
+          add(role,path);
+          return;
+        }
+        for (const dir of children) {
+          const name = shootName(dir.name);
+          if (rows.has(norm(name)) || (shootDay(name) && !group(name))) { add(role,dir.path); continue; }
+          if (depth >= 7) { warnings.add(rootText[role]); continue; }
+          const checkName = role === 'retouch' || role === 'approval';
+          if (checkName || !api.parse('',dir.name).code)
+            next.push({role, path:dir.path, probe:checkName || !group(dir.name)});
+        }
+      });
+      level = next;
+    }
   }
   async function details(row) {
-    const facts = collectArticles();
+    // Индекс сдачи может найти ещё один дроп, пока уже читается отбор.
+    // Дочитываем только новые пути и завершаем строку после окончания поиска.
+    if (!work.has(row)) work.set(row,{ facts:collectArticles(), cursor:0 });
+    const job = work.get(row), facts = job.facts;
     let rootPath;
     async function read(path, role, depth, unit, origin, downloaded) {
       if (depth > 12) { row.issues.add(rootText[role]); return; }
-      const entries = await list(path);
+      let entries;
+      try { entries = await list(path); }
+      catch (e) { if (e === stopped) throw e; row.issues.add(rootText[role]); return; }
       cache.delete(path);
       const base = role === 'archive' || role === 'source';
       const stage = role === 'archive' ? 'source' : role === 'ready' ? 'site' : role;
@@ -292,6 +372,7 @@ function catalogReader(api, changed, priority) {
         try {
           const data = await api.state(path);
           check();
+          tick('cards');
           readTimes(row.times, data);
           if (base) facts.cards(data, api.letters);
         } catch (e) {
@@ -334,7 +415,8 @@ function catalogReader(api, changed, priority) {
         }
       }
     }
-    for (const { role, path } of row.roots) {
+    while (job.cursor < row.roots.length) {
+      const { role, path } = row.roots[job.cursor++];
       rootPath = path;
       const known = api.articleDirs?.(role, path, row.id);
       if (known?.length) {
@@ -346,49 +428,119 @@ function catalogReader(api, changed, priority) {
         }
         continue;
       }
-      try { await read(path, role, 0, null, rootText[role]); }
+      const origin = role === 'site' && history.some(d=>path.startsWith(d.path+'/')) ? 'Сайт · Готово' : rootText[role];
+      try { await read(path, role, 0, null, origin); }
       catch (e) { if (e === stopped) throw e; row.issues.add(rootText[role]); }
     }
     check();
-    finish(row, facts.list());
+    if (!phase) {
+      finish(row, facts.list());
+      if (readingHistory || !history.length) work.delete(row);
+      delete row.preview;
+    } else {
+      // Список артикулов можно раскрыть ещё до окончания поиска поздних сдач.
+      row.items = facts.list();
+      if (row.items.length && !row.issues.size && (!row.preview || row.items.length >= row.preview.n)) {
+        row.preview = {n:row.items.length};
+        for (const {stage} of row.items) {
+          if (stage !== 'site') row.preview[stage] = (row.preview[stage] || 0) + 1;
+        }
+      }
+    }
+  }
+  const inFlight = new Set();
+  // Архив иногда содержит промежуточную папку с именем каталога. Раскрываем
+  // её только при наличии отдельных съёмок. Обычные папки без даты сохраняем.
+  function archiveGroup(dir) {
+    const name = leaf(dir.path);
+    return !dir.summary && !shootDay(shootName(name)) &&
+      (norm(name) === norm(leaf(api.catalog || '')) || norm(name)==='каталог');
+  }
+  async function archiveEntries(dirs) {
+    const result = dirs.filter(d=>!archiveGroup(d));
+    for (const dir of dirs.filter(archiveGroup)) {
+      const entries = await safeIndex('archive',dir.path);
+      const nested = folders(entries);
+      if (!entries.some(x => x.name === '_contentpulse.json' || media(x)) &&
+          nested.length && nested.every(x => shootDay(shootName(x.name)) && !group(shootName(x.name)))) {
+        result.push(...nested);
+      } else result.push(dir);
+    }
+    return result;
+  }
+  async function readRows() {
+    while (true) {
+      check();
+      const available = [...rows.values()].filter(r => r.status === 'pending' && !inFlight.has(r) &&
+        (!phase || work.get(r)?.cursor !== r.roots.length));
+      if (!available.length) return;
+      available.sort((a,b) => b.day.localeCompare(a.day) || compare(a.name,b.name));
+      const row = available[priority?.(available) || 0];
+      inFlight.add(row);
+      try { await details(row); }
+      finally { inFlight.delete(row); }
+      changed();
+    }
   }
   async function run() {
     try {
-      // Не более трёх параллельных чтений. При закрытии новые не запускаются.
-      const runPool = async (jobs, work, choose) => {
-        const queue = jobs.slice();
-        async function worker() {
-          while (queue.length) {
-            check();
-            const i = choose ? choose(queue) : 0;
-            await work(queue.splice(i, 1)[0]);
-          }
-        }
-        await Promise.all([worker(), worker(), worker()]);
-      };
-      const initial = api.roots.filter(r => r.role === 'archive' || r.role === 'source');
-      await runPool(initial, async ({ role, path }) => {
-        const entries = await safeIndex(role, path);
-        folders(entries).forEach(d => {
-          const row = add(role, d.path);
-          if (row && d.expected) row.expected = Math.max(row.expected || 0, d.expected);
-        });
-        changed();
-      });
-      phase = 'Читаю этапы';
-      const stageRoots = api.roots.filter(r => !initial.includes(r));
-      await runPool(stageRoots.filter(r => r.role === 'retouch' || r.role === 'approval'), discover);
-      phase = 'Ищу папки сдачи';
-      changed();
-      await runPool(stageRoots.filter(r => r.role === 'review' || r.role === 'site'), discover);
       check();
-      phase = '';
-      const sorted = [...rows.values()].sort((a,b) => b.day.localeCompare(a.day) || compare(a.name, b.name));
-      changed();
-      await runPool(sorted, async row => { await details(row); changed(); }, priority);
-    } finally { cache.clear(); }
+      const initial = api.roots.filter(r => r.role === 'archive' || r.role === 'source');
+      const base = new Map(initial.map(r => [r, (api.snapshot?.(r) || []).map(d =>
+        ({path:d.path, summary:savedCounts(d.custom_properties?.cp_sum)}))
+        .filter(d=>r.role !== 'archive' || !archiveGroup(d))]));
+      // Заменяем предварительные списки целиком. Удалённая папка не останется в отчёте.
+      const showBase = () => {
+        rows.clear();
+        for (const [root, dirs] of base) for (const d of dirs) add(root.role,d.path,d.summary);
+        changed();
+      };
+      showBase();
+      await pool(initial.slice(),3,async root => {
+        const entries = await safeIndex(root.role,root.path);
+        check();
+        const dirs = folders(entries);
+        base.set(root, root.role === 'archive' ? await archiveEntries(dirs) : dirs);
+        check();
+        showBase();
+      });
+      const stageRoots = api.roots.filter(r => !base.has(r));
+      phase = 'Читаю этапы';
+      const index = async () => {
+        await discover(stageRoots.filter(r => r.role === 'retouch' || r.role === 'approval'));
+        phase = 'Ищу папки сдачи';
+        changed();
+        await discover(stageRoots.filter(r => r.role === 'review' || r.role === 'site'));
+        check();
+        phase = '';
+        changed();
+        // Если считывание первых строк завершилось раньше поиска, всё равно
+        // используем все три места очереди на большом архиве.
+        await Promise.all(inFlight.size ? [readRows(),readRows()] : [readRows(),readRows(),readRows()]);
+      };
+      await Promise.all([index(),readRows()]);
+      if (history.length) {
+        check();
+        readingHistory = true;
+        phase = 'Проверяю историю сдач';
+        changed();
+        await discover(history);
+        check();
+        phase = '';
+        changed();
+        await Promise.all([readRows(),readRows(),readRows()]);
+      }
+    } catch (e) {
+      cancel();
+      throw e;
+    } finally {
+      cache.clear();
+      for (const row of rows.values()) work.delete(row);
+    }
   }
-  return { rows, warnings, run, get phase() { return phase; }, cancel() { canceled = true; cache.clear(); } };
+  function cancel() { canceled = true; cache.clear(); api.close?.(); }
+  return { rows, warnings, progress, inFlight, run, get phase() { return phase; },
+    get hasHistory() { return history.length > 0; }, cancel };
 }
 
 // На Диске modified может быть датой любого исправления. Для интервалов берём только записи действий.
@@ -532,7 +684,8 @@ function timingStats(rows,metric,esc) {
   return Object.entries(intervalLabels).map(([k,label])=>{
     const v = values.map(x=>x[k]).filter(Number.isFinite), med = median(v);
     const display = med == null ? '—' : k === 'cycle' ? med.toLocaleString('ru-RU')+' дн.' : duration(med);
-    return metric(label,esc(display),'Медиана · '+v.length+' из '+rows.length,k==='cycle'?'positive':'');
+    const pending = !values.length && rows.some(r=>r.status==='pending');
+    return metric(label,pending ? '…' : esc(display),pending ? 'Идёт сверка' : 'Медиана · '+v.length+' из '+rows.length,k==='cycle'?'positive':'');
   }).join('');
 }
 function planText(row,key,limit) {
@@ -570,7 +723,7 @@ function timingDetails(row,esc) {
     ' · От выгрузки до первой доступной отметки скачивания — '+esc(duration(speed.handoff))+'</p>';
 }
 
-const styleText = ":host{all:initial;display:block;--ink:#f2f1ed;--muted:#adaea9;--copper:#e0ac81;--line:#343431;--base:#141413;--field:#1c1c1a;--green:#94cea8;color:var(--ink);font:13px/1.45 Manrope,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;font-variant-numeric:tabular-nums;color-scheme:dark}\n:host([hidden]),[hidden]{display:none!important}\n*{box-sizing:border-box}\nbutton,input,select{font:inherit;color:inherit}\nbutton,select,.search{border:1px solid var(--line);border-radius:6px;background:var(--field);min-height:34px;padding:6px 12px}\nbutton,select{cursor:pointer}\nbutton{display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;gap:7px}\nbutton:disabled,select:disabled{opacity:.55;cursor:default}\nbutton:hover:not(:disabled),select:hover,.search:focus-within{color:white;border-color:#716251;background:#272621}\nbutton:focus-visible,select:focus-visible,.search:focus-within{outline:2px solid var(--copper);outline-offset:1px}\nnav,.modes{display:flex;align-items:center;padding:3px;background:#1a1a18;border:1px solid var(--line);border-radius:7px;gap:1px}\nnav{margin-right:12px}\nnav button,.modes button,.picks button{min-height:28px;padding:4px 11px;background:transparent;color:var(--muted);border:1px solid transparent;font-size:12px;font-weight:550;border-radius:4px}\nnav button[aria-pressed=true],.modes button[aria-pressed=true],.picks button[aria-pressed=true]{color:#f3c7a2;background:#382c22;border-color:#674d37}\n#panel{position:fixed;inset:62px 0 0;background:var(--base);z-index:90;overflow:auto;overscroll-behavior:contain;color:var(--ink);text-align:left;letter-spacing:normal}\n.page{max-width:1750px;margin:auto;padding:28px clamp(18px,3vw,54px) 25px}\n.heading,.controls,.sync,.metric,.legend,.picks,.search{display:flex;align-items:center;gap:10px}\n.heading{justify-content:space-between;margin-bottom:23px}\nh1{font-size:clamp(22px,2.1vw,30px);letter-spacing:-.03em;line-height:1.26;font-weight:600;margin:0}\np,footer,#feedback,#catalog{color:var(--muted);font-size:12px;margin:6px 0 0}\n#feedback{margin:0 6px 0 0}\n#catalog{max-width:65vw;overflow-wrap:anywhere}\n#refresh{font-size:12px}\n.controls{flex-wrap:wrap;margin-bottom:18px}\nselect{max-width:100%;padding-right:7px;font-size:12.5px;height:36px}\n#stage{width:156px}\n#reset{border:none;background:none;color:var(--copper);font-size:12px}\n.space{flex:1}\n.search{width:215px;gap:8px;height:36px;padding:5px 10px;color:var(--muted)}\n.search input{min-width:0;width:100%;background:none;color:var(--ink);border:0;outline:0;font-size:12.5px}\n.search input::placeholder{color:#999992}\n#metrics{display:grid;grid-template-columns:repeat(5,1fr);background:#1b1b19;border:1px solid var(--line);border-radius:9px 9px 0 0;padding:19px 0}\n.metric{padding:0 clamp(12px,1.7vw,34px);align-items:flex-start;flex-direction:column;gap:4px}\n.metric+.metric{border-left:1px solid var(--line)}\n.metric span{font-size:13px;color:#c9c8c0;font-weight:500}\n.metric strong{font:550 clamp(25px,2.5vw,36px)/1.3 Manrope,-apple-system,system-ui,sans-serif;letter-spacing:-.035em}\n.metric small{font-size:11.5px;color:var(--muted)}\n.metric em{font-size:65%;font-style:normal;color:var(--muted);font-weight:450}\n.positive strong{color:var(--green)}\n#info{background:#1b1b19;border:1px solid var(--line);border-top:none;border-radius:0 0 9px 9px;overflow:hidden}\n.strip{display:flex;height:5px;gap:2px;margin:0 clamp(12px,1.7vw,34px);border-radius:3px;overflow:hidden}\n.strip i{height:100%;border-radius:0;min-width:1px}\n.legend{gap:4px 16px;flex-wrap:wrap;padding:9px clamp(12px,1.7vw,34px) 10px}\n.legend button{font-size:12px;min-height:27px;color:#cccac5;background:transparent;padding:3px 0;border:0}\n.legend button[aria-pressed=true]{color:var(--copper);text-decoration:underline;text-underline-offset:4px}\n.legend b,.picks b{color:var(--ink);font-weight:600}\n.tone-source{--tone:#b4ad9e}.tone-approval{--tone:#bab0e5}.tone-retouch{--tone:#e1b273}.tone-review{--tone:#86b8e4}.tone-site,.tone-done,.tone-closed{--tone:var(--green)}.tone-reject,.tone-error{--tone:#ec968a}.tone-rework{--tone:#e98f60}.tone-partial{--tone:#a6cfd1}\ni{display:inline-block;background:var(--tone,#a5a59f);width:7px;height:7px;border-radius:50%;flex:none}\n.table-wrap{overflow:auto;margin-top:22px;border:1px solid var(--line);border-radius:8px;background:#191918}\ntable{width:100%;border-spacing:0;border-collapse:separate;text-align:right;font-size:13px}\nth,td{border-bottom:1px solid #30302d;vertical-align:middle;padding:13px 10px}\nth{padding:0 10px;background:#222220;color:#aaa9a1;font-size:11.5px;font-weight:500;white-space:nowrap}\nth button,td button[data-toggle]{padding:0;min-height:39px;background:transparent;color:inherit;border:0}\nth button:hover:not(:disabled),td button[data-toggle]:hover:not(:disabled){background:transparent;color:var(--copper)}\nth[aria-sort]{color:var(--copper)}\n.c-day,.c-name,.c-status,.c-site{text-align:left}\n.c-day{width:120px;padding:0 8px 0 16px;color:#b9b8b2;font-size:12px}\nth.c-day{padding-left:37px}\n.c-day svg{stroke:#adaba4}\n.opened .c-day svg{transform:rotate(90deg);stroke:var(--copper)}\n.c-name{min-width:182px;max-width:28vw;overflow-wrap:anywhere;font-weight:550}\n.c-name small{display:block;color:var(--muted);font-size:11px;font-weight:400;margin-top:3px}\n.c-status{width:159px}\n.status{color:var(--tone,#b3b3aa);display:inline-flex;gap:7px;align-items:center;font-size:12px;white-space:nowrap}\n.c-n{font-weight:650}\n.dash{color:#666660}\n.c-site{width:120px;min-width:104px;white-space:nowrap;padding-right:19px;color:#aaa9a3;font-size:12px}\n.c-site b{color:var(--ink);font-weight:600}\n.meter{height:4px;border-radius:2px;overflow:hidden;background:#3a3a36;margin-top:5px}\n.meter div{height:100%;background:var(--green)}\n.shoot{cursor:pointer}\n.shoot:hover{background:#22221f}\n.shoot.opened{background:#2b251f}\n.opened .c-day{box-shadow:inset 3px 0 var(--copper)}\ntbody>tr:last-child>td{border-bottom:0}\n.detail{background:#161614;text-align:left;padding:15px 26px 19px 37px}\n.picks{flex-wrap:wrap;gap:4px;margin-bottom:11px}\n.picks button{font-size:12px}\n.articles{font-size:12.5px;text-align:left;background:#1b1b19;border:1px solid #30302c;border-radius:6px;overflow:hidden}\n.articles th,.articles td{padding:8px 14px}\n.articles th{background:#21211f}\n.articles i{margin-right:8px}\n.articles td:first-child{width:21%;font-family:\"IBM Plex Mono\",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}\n.articles td:nth-child(2){width:24%}\n.articles td:nth-child(3){width:17%}\n.articles td:last-child{color:var(--muted)}\n.hit td:first-child{color:#ffd69d;background:#443524}\n#nothing{text-align:center;padding:38px 12px;color:var(--muted)}\n#warning,.notice{margin:12px 0;padding:10px 14px;color:#ecd1a3;background:#30281e;border-radius:6px}\nfooter{padding-top:10px;font-size:11.5px;line-height:1.6}\n@media(max-width:1150px){\n  th,td{padding-left:7px;padding-right:7px}\n  .c-name{min-width:153px}\n  .c-site{min-width:90px;padding-right:12px}\n  .legend{column-gap:13px}\n  .space{display:none}\n}\n@media(max-width:960px){\n  .page{padding:18px 14px}\n  #metrics{grid-template-columns:repeat(5,minmax(0,1fr))}\n  .metric strong{font-size:22px}\n  .metric small{display:none}\n  .table-wrap>table>thead .c-source,.table-wrap>table>thead .c-approval,.table-wrap>table>thead .c-retouch,.table-wrap>table>thead .c-review,.table-wrap>table>thead .c-rework,.table-wrap>table>thead .c-reject,\n  .shoot td:nth-child(n+5):nth-child(-n+10){display:none}\n}\n@media(max-width:700px){\n  nav{margin-right:0}\n  nav button{padding:3px 7px}\n  .heading{align-items:flex-start;gap:7px;margin-bottom:16px}\n  .sync{flex-direction:column-reverse;align-items:flex-end;gap:4px}\n  #feedback{font-size:10px;margin:0;white-space:nowrap}\n  .controls{gap:7px}\n  .modes{width:100%}\n  .modes button{flex:1;padding:3px}\n  #stage{width:132px}\n  .search{flex:1;min-width:150px}\n  #metrics{display:flex;flex-wrap:wrap;gap:16px 0;padding:14px 0}\n  .metric span{font-size:12px}\n  .metric{width:33.33%;gap:0}\n  .metric:nth-child(n+4){width:50%}\n  .metric:nth-child(4){border:none}\n  .table-wrap{margin-top:15px}\n  .table-wrap>table,.table-wrap>table>tbody,.table-wrap>table>tbody>tr,.table-wrap>table>tbody>tr>td{display:block}\n  .table-wrap>table>thead{display:none}\n  .table-wrap>table>tbody>tr.shoot{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;padding:10px 13px;border-bottom:1px solid var(--line)}\n  .table-wrap>table>tbody>tr.shoot>td{padding:0;width:auto;border:none;max-width:none;min-width:0}\n  .table-wrap>table>tbody>tr.shoot>td:nth-child(n+4):nth-child(-n+10){display:none}\n  .c-name{grid-column:1/3;grid-row:2}\n  .c-status{text-align:right}\n  .c-site{grid-column:1/3;display:flex!important;align-items:center;gap:4px}\n  .c-site:before{content:'На сайте'}\n  .meter{flex:1;margin:0 0 0 8px}\n  .c-day button[data-toggle]{min-height:22px}\n  .opened .c-day{box-shadow:none}\n  .detail{padding:10px}\n  .articles{font-size:11px;table-layout:fixed}\n  .articles th,.articles td{white-space:normal;overflow-wrap:anywhere;padding:6px 4px;font-size:11px}\n  .articles i{display:none}\n}\n\n.views{display:flex;gap:22px;border-bottom:1px solid var(--line);margin:-8px 0 16px}\n.views button{padding:9px 2px;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);background:none;font-weight:600}\n.views button[aria-pressed=true]{border-bottom-color:var(--copper);color:var(--copper)}\n.open-name{display:inline;padding:0;border:0;min-height:0;text-align:left;background:none;color:#edc19e;line-height:1.55;white-space:normal;overflow-wrap:anywhere;cursor:pointer;text-underline-offset:3px;text-decoration:underline;text-decoration-color:#70543e}\n.open-name:hover:not(:disabled){background:none;color:#ffe4c5;text-decoration-color:currentColor}\n#type{max-width:180px}\n#plans{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center;margin:-3px 0 15px;color:var(--muted);font-size:12px}\n#plans input{width:63px;margin-left:6px;border:1px solid var(--line);border-radius:4px;padding:5px 6px;background:var(--field);color:var(--ink)}\n#metrics.time-summary{border-radius:9px}\n.time-summary .metric strong{font-size:clamp(16px,1.8vw,25px)}\n.time-table td small,.timeline small{display:block;color:var(--muted);font-size:11px;margin-top:3px}\n.time-table td small.late{color:#ef998b}\n.timeline{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}\n.timeline span{display:block;color:var(--copper);font-size:12px;margin-bottom:4px}\n.timeline+p{margin-top:16px}\n@media(max-width:1150px){.time-table .shoot td{display:table-cell}.time-table>table{min-width:880px}}\n@media(max-width:700px){\n .modes button{font-size:11px}\n #type,#period{max-width:100%}\n .time-table>table{min-width:0}\n .time-table>table>tbody>tr.shoot>td:nth-child(n+3){display:block!important;grid-column:1/3;text-align:left;font-size:12px}\n .time-table>table>tbody>tr.shoot>td:nth-child(3){grid-row:3}\n .time-table>table>tbody>tr.shoot>td:nth-child(n+3)::before{display:inline-block;width:38%;color:var(--muted)}\n .time-table .shoot td:nth-child(3)::before{content:'В ретушь'}\n .time-table .shoot td:nth-child(4)::before{content:'Сдача в 04'}\n .time-table .shoot td:nth-child(5)::before{content:'03 → 04'}\n .time-table .shoot td:nth-child(6)::before{content:'Выгрузка в 05'}\n .time-table .shoot td:nth-child(7)::before{content:'04 → 05'}\n .time-table .shoot td:nth-child(8)::before{content:'Весь цикл'}\n .time-table .shoot td:nth-child(n+3) small{display:inline;margin-left:6px}\n .timeline{grid-template-columns:1fr 1fr}\n}\n";
+const styleText = ":host{all:initial;display:block;--ink:#f2f1ed;--muted:#adaea9;--copper:#e0ac81;--line:#343431;--base:#141413;--field:#1c1c1a;--green:#94cea8;color:var(--ink);font:13px/1.45 Manrope,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;font-variant-numeric:tabular-nums;color-scheme:dark}\n:host([hidden]),[hidden]{display:none!important}\n*{box-sizing:border-box}\nbutton,input,select{font:inherit;color:inherit}\nbutton,select,.search{border:1px solid var(--line);border-radius:6px;background:var(--field);min-height:34px;padding:6px 12px}\nbutton,select{cursor:pointer}\nbutton{display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;gap:7px}\nbutton:disabled,select:disabled{opacity:.55;cursor:default}\nbutton:hover:not(:disabled),select:hover,.search:focus-within{color:white;border-color:#716251;background:#272621}\nbutton:focus-visible,select:focus-visible,.search:focus-within{outline:2px solid var(--copper);outline-offset:1px}\nnav,.modes{display:flex;align-items:center;padding:3px;background:#1a1a18;border:1px solid var(--line);border-radius:7px;gap:1px}\nnav{margin-right:12px}\nnav button,.modes button,.picks button{min-height:28px;padding:4px 11px;background:transparent;color:var(--muted);border:1px solid transparent;font-size:12px;font-weight:550;border-radius:4px}\nnav button[aria-pressed=true],.modes button[aria-pressed=true],.picks button[aria-pressed=true]{color:#f3c7a2;background:#382c22;border-color:#674d37}\n#panel{position:fixed;inset:62px 0 0;background:var(--base);z-index:90;overflow:auto;overscroll-behavior:contain;color:var(--ink);text-align:left;letter-spacing:normal}\n.page{max-width:1750px;margin:auto;padding:28px clamp(18px,3vw,54px) 25px}\n.heading,.controls,.sync,.metric,.legend,.picks,.search{display:flex;align-items:center;gap:10px}\n.heading{justify-content:space-between;margin-bottom:23px}\nh1{font-size:clamp(22px,2.1vw,30px);letter-spacing:-.03em;line-height:1.26;font-weight:600;margin:0}\np,footer,#feedback,#catalog{color:var(--muted);font-size:12px;margin:6px 0 0}\n#feedback{margin:0 6px 0 0;text-align:right;white-space:pre-line;font-variant-numeric:tabular-nums}\n.estimate{color:#d9bb9e;font-weight:500;white-space:nowrap;font-size:12px}\n#catalog{max-width:65vw;overflow-wrap:anywhere}\n#refresh{font-size:12px}\n.controls{flex-wrap:wrap;margin-bottom:18px}\nselect{max-width:100%;padding-right:7px;font-size:12.5px;height:36px}\n#stage{width:156px}\n#reset{border:none;background:none;color:var(--copper);font-size:12px}\n.space{flex:1}\n.search{width:215px;gap:8px;height:36px;padding:5px 10px;color:var(--muted)}\n.search input{min-width:0;width:100%;background:none;color:var(--ink);border:0;outline:0;font-size:12.5px}\n.search input::placeholder{color:#999992}\n#metrics{display:grid;grid-template-columns:repeat(5,1fr);background:#1b1b19;border:1px solid var(--line);border-radius:9px 9px 0 0;padding:19px 0}\n.metric{padding:0 clamp(12px,1.7vw,34px);align-items:flex-start;flex-direction:column;gap:4px}\n.metric+.metric{border-left:1px solid var(--line)}\n.metric span{font-size:13px;color:#c9c8c0;font-weight:500}\n.metric strong{font:550 clamp(25px,2.5vw,36px)/1.3 Manrope,-apple-system,system-ui,sans-serif;letter-spacing:-.035em}\n.metric small{font-size:11.5px;color:var(--muted)}\n.metric em{font-size:65%;font-style:normal;color:var(--muted);font-weight:450}\n.positive strong{color:var(--green)}\n#info{background:#1b1b19;border:1px solid var(--line);border-top:none;border-radius:0 0 9px 9px;overflow:hidden}\n.strip{display:flex;height:5px;gap:2px;margin:0 clamp(12px,1.7vw,34px);border-radius:3px;overflow:hidden}\n.strip i{height:100%;border-radius:0;min-width:1px}\n.legend{gap:4px 16px;flex-wrap:wrap;padding:9px clamp(12px,1.7vw,34px) 10px}\n.legend button{font-size:12px;min-height:27px;color:#cccac5;background:transparent;padding:3px 0;border:0}\n.legend button[aria-pressed=true]{color:var(--copper);text-decoration:underline;text-underline-offset:4px}\n.legend b,.picks b{color:var(--ink);font-weight:600}\n.tone-source{--tone:#b4ad9e}.tone-approval{--tone:#bab0e5}.tone-retouch{--tone:#e1b273}.tone-review{--tone:#86b8e4}.tone-site,.tone-done,.tone-closed{--tone:var(--green)}.tone-reject,.tone-error{--tone:#ec968a}.tone-rework{--tone:#e98f60}.tone-partial{--tone:#a6cfd1}\ni{display:inline-block;background:var(--tone,#a5a59f);width:7px;height:7px;border-radius:50%;flex:none}\n.table-wrap{overflow:auto;margin-top:22px;border:1px solid var(--line);border-radius:8px;background:#191918}\ntable{width:100%;border-spacing:0;border-collapse:separate;text-align:right;font-size:13px}\nth,td{border-bottom:1px solid #30302d;vertical-align:middle;padding:13px 10px}\nth{padding:0 10px;background:#222220;color:#aaa9a1;font-size:11.5px;font-weight:500;white-space:nowrap}\nth button,td button[data-toggle]{padding:0;min-height:39px;background:transparent;color:inherit;border:0}\nth button:hover:not(:disabled),td button[data-toggle]:hover:not(:disabled){background:transparent;color:var(--copper)}\nth[aria-sort]{color:var(--copper)}\n.c-day,.c-name,.c-status,.c-site{text-align:left}\n.c-day{width:120px;padding:0 8px 0 16px;color:#b9b8b2;font-size:12px}\nth.c-day{padding-left:37px}\n.c-day svg{stroke:#adaba4}\n.opened .c-day svg{transform:rotate(90deg);stroke:var(--copper)}\n.c-name{min-width:182px;max-width:28vw;overflow-wrap:anywhere;font-weight:550}\n.c-name small{display:block;color:var(--muted);font-size:11px;font-weight:400;margin-top:3px}\n.c-status{width:159px}\n.status{color:var(--tone,#b3b3aa);display:inline-flex;gap:7px;align-items:center;font-size:12px;white-space:nowrap}\n.c-n{font-weight:650}\n.dash{color:#666660}\n.c-site{width:120px;min-width:104px;white-space:nowrap;padding-right:19px;color:#aaa9a3;font-size:12px}\n.c-site b{color:var(--ink);font-weight:600}\n.meter{height:4px;border-radius:2px;overflow:hidden;background:#3a3a36;margin-top:5px}\n.meter div{height:100%;background:var(--green)}\n.shoot{cursor:pointer}\n.shoot:hover{background:#22221f}\n.shoot.opened{background:#2b251f}\n.opened .c-day{box-shadow:inset 3px 0 var(--copper)}\ntbody>tr:last-child>td{border-bottom:0}\n.detail{background:#161614;text-align:left;padding:15px 26px 19px 37px}\n.picks{flex-wrap:wrap;gap:4px;margin-bottom:11px}\n.picks button{font-size:12px}\n.articles{font-size:12.5px;text-align:left;background:#1b1b19;border:1px solid #30302c;border-radius:6px;overflow:hidden}\n.articles th,.articles td{padding:8px 14px}\n.articles th{background:#21211f}\n.articles i{margin-right:8px}\n.articles td:first-child{width:21%;font-family:\"IBM Plex Mono\",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}\n.articles td:nth-child(2){width:24%}\n.articles td:nth-child(3){width:17%}\n.articles td:last-child{color:var(--muted)}\n.hit td:first-child{color:#ffd69d;background:#443524}\n#nothing{text-align:center;padding:38px 12px;color:var(--muted)}\n#warning,.notice{margin:12px 0;padding:10px 14px;color:#ecd1a3;background:#30281e;border-radius:6px}\nfooter{padding-top:10px;font-size:11.5px;line-height:1.6}\n@media(max-width:1150px){\n  th,td{padding-left:7px;padding-right:7px}\n  .c-name{min-width:153px}\n  .c-site{min-width:90px;padding-right:12px}\n  .legend{column-gap:13px}\n  .space{display:none}\n}\n@media(max-width:960px){\n  .page{padding:18px 14px}\n  #metrics{grid-template-columns:repeat(5,minmax(0,1fr))}\n  .metric strong{font-size:22px}\n  .metric small{display:none}\n  .table-wrap>table>thead .c-source,.table-wrap>table>thead .c-approval,.table-wrap>table>thead .c-retouch,.table-wrap>table>thead .c-review,.table-wrap>table>thead .c-rework,.table-wrap>table>thead .c-reject,\n  .shoot td:nth-child(n+5):nth-child(-n+10){display:none}\n}\n@media(max-width:700px){\n  nav{margin-right:0}\n  nav button{padding:3px 7px}\n  .heading{align-items:flex-start;gap:7px;margin-bottom:16px}\n  .sync{flex-direction:column-reverse;align-items:flex-end;gap:4px}\n  #feedback{font-size:10px;margin:0;white-space:nowrap}\n  .controls{gap:7px}\n  .modes{width:100%}\n  .modes button{flex:1;padding:3px}\n  #stage{width:132px}\n  .search{flex:1;min-width:150px}\n  #metrics{display:flex;flex-wrap:wrap;gap:16px 0;padding:14px 0}\n  .metric span{font-size:12px}\n  .metric{width:33.33%;gap:0}\n  .metric:nth-child(n+4){width:50%}\n  .metric:nth-child(4){border:none}\n  .table-wrap{margin-top:15px}\n  .table-wrap>table,.table-wrap>table>tbody,.table-wrap>table>tbody>tr,.table-wrap>table>tbody>tr>td{display:block}\n  .table-wrap>table>thead{display:none}\n  .table-wrap>table>tbody>tr.shoot{display:grid;grid-template-columns:auto 1fr;gap:5px 10px;padding:10px 13px;border-bottom:1px solid var(--line)}\n  .table-wrap>table>tbody>tr.shoot>td{padding:0;width:auto;border:none;max-width:none;min-width:0}\n  .table-wrap>table>tbody>tr.shoot>td:nth-child(n+4):nth-child(-n+10){display:none}\n  .c-name{grid-column:1/3;grid-row:2}\n  .c-status{text-align:right}\n  .c-site{grid-column:1/3;display:flex!important;align-items:center;gap:4px}\n  .c-site:before{content:'На сайте'}\n  .meter{flex:1;margin:0 0 0 8px}\n  .c-day button[data-toggle]{min-height:22px}\n  .opened .c-day{box-shadow:none}\n  .detail{padding:10px}\n  .articles{font-size:11px;table-layout:fixed}\n  .articles th,.articles td{white-space:normal;overflow-wrap:anywhere;padding:6px 4px;font-size:11px}\n  .articles i{display:none}\n}\n\n.views{display:flex;gap:22px;border-bottom:1px solid var(--line);margin:-8px 0 16px}\n.views button{padding:9px 2px;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);background:none;font-weight:600}\n.views button[aria-pressed=true]{border-bottom-color:var(--copper);color:var(--copper)}\n.open-name{display:inline;padding:0;border:0;min-height:0;text-align:left;background:none;color:#edc19e;line-height:1.55;white-space:normal;overflow-wrap:anywhere;cursor:pointer;text-underline-offset:3px;text-decoration:underline;text-decoration-color:#70543e}\n.open-name:hover:not(:disabled){background:none;color:#ffe4c5;text-decoration-color:currentColor}\n#type{max-width:180px}\n#plans{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center;margin:-3px 0 15px;color:var(--muted);font-size:12px}\n#plans input{width:63px;margin-left:6px;border:1px solid var(--line);border-radius:4px;padding:5px 6px;background:var(--field);color:var(--ink)}\n#metrics.time-summary{border-radius:9px}\n.time-summary .metric strong{font-size:clamp(16px,1.8vw,25px)}\n.time-table td small,.timeline small{display:block;color:var(--muted);font-size:11px;margin-top:3px}\n.time-table td small.late{color:#ef998b}\n.timeline{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}\n.timeline span{display:block;color:var(--copper);font-size:12px;margin-bottom:4px}\n.timeline+p{margin-top:16px}\n@media(max-width:1150px){.time-table .shoot td{display:table-cell}.time-table>table{min-width:880px}}\n@media(max-width:700px){\n .modes button{font-size:11px}\n #type,#period{max-width:100%}\n .time-table>table{min-width:0}\n .time-table>table>tbody>tr.shoot>td:nth-child(n+3){display:block!important;grid-column:1/3;text-align:left;font-size:12px}\n .time-table>table>tbody>tr.shoot>td:nth-child(3){grid-row:3}\n .time-table>table>tbody>tr.shoot>td:nth-child(n+3)::before{display:inline-block;width:38%;color:var(--muted)}\n .time-table .shoot td:nth-child(3)::before{content:'В ретушь'}\n .time-table .shoot td:nth-child(4)::before{content:'Сдача в 04'}\n .time-table .shoot td:nth-child(5)::before{content:'03 → 04'}\n .time-table .shoot td:nth-child(6)::before{content:'Выгрузка в 05'}\n .time-table .shoot td:nth-child(7)::before{content:'04 → 05'}\n .time-table .shoot td:nth-child(8)::before{content:'Весь цикл'}\n .time-table .shoot td:nth-child(n+3) small{display:inline;margin-left:6px}\n .timeline{grid-template-columns:1fr 1fr}\n}\n";
 // Изолированная панель внутри своей теневой разметки. Не подменяет функции витрины.
 function mount({ getAPI, demo = false, autoOpen = false }) {
   const shelf = document.getElementById('cpShelf');
@@ -591,7 +744,7 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
   const arrow = svg('M9 5l7 7-7 7', 14);
   const labels = { all:'Всё время', day:'Дата', week:'Неделя', month:'Месяц', undated:'Без даты' };
   const blank = () => ({ mode:'all', period:'', type:'', stage:'', q:'' });
-  let filter = blank(), reader, api, busy = false, open = false, issue = '', updated = 0, timer;
+  let filter = blank(), reader, api, busy = false, open = false, issue = '', updated = 0, timer, pulse;
   let order = 'day', direction = -1, times = false, jumping = false, returning = false;
   const limits = { review:'', site:'' };
   const expanded = new Map();
@@ -620,7 +773,7 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     '<div class="table-wrap"><table aria-label="Съёмки"><thead><tr></tr></thead><tbody id="rows"></tbody></table>' +
     '<div id="nothing" hidden></div></div>' +
     '<footer id="time-note" hidden>Время московское. Интервалы в часах — между первыми зарегистрированными действиями по съёмке. Весь цикл — календарные дни от съёмки до последней выгрузки у завершённых съёмок. Даты по папкам не участвуют в расчёте часов. Прочерк означает, что надёжной пары дат нет.</footer>' +
-    '<footer id="summary-note">Дата указана по названию съёмки. Один код в разных съёмках считается в каждой. «На сайте» означает наличие файлов в папке сдачи или в «Готово» внутри архива.</footer></div></section>';
+    '<footer id="summary-note">Дата взята из названия съёмки. «На сайте» учитывает фото и видео в 05, включая «05_САЙТ/ГОТОВО», и в «Готово» внутри архива. В каждой съёмке артикул учитывается один раз.</footer></div></section>';
   head.insertBefore(host, anchor);
   const panel = $('#panel');
   const fit = () => { panel.style.top = Math.max(0, head.getBoundingClientRect().bottom) + 'px'; };
@@ -636,8 +789,9 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
   }
   tableHead();
   function sorted(rows) {
-    const value = r => order === 'status' ? statusText[r.status] : order === 'n' ? r.items.length :
-      order === 'site' ? r.items.length ? r.counts.site / r.items.length : -1 : r[order] ?? r.counts[order] ?? -1;
+    const value = r => order === 'status' ? statusText[r.status] : order === 'n' ? r.preview?.n ?? r.items.length :
+      order === 'site' ? r.items.length && r.status !== 'pending' ? r.counts.site / r.items.length : -1 :
+      r[order] ?? r.counts[order] ?? r.preview?.[order] ?? -1;
     const numeric = times && !['day','name'].includes(order);
     return rows.sort((a,b) => {
       if (numeric) {
@@ -655,19 +809,34 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     return '<div class="metric '+cls+'"><span>'+label+'</span><strong>'+fmt(n)+'</strong><small>'+hint+'</small></div>';
   }
   function renderStats(t) {
-    const s = t.stages;
+    const s = t.stages, a = t.estimates;
+    const checked = t.total - t.pending - t.errors;
+    const waiting = busy && (!t.total || t.pending > 0);
+    const missing = !checked && (waiting || t.errors || issue || reader?.warnings.size);
+    const notYet = busy ? '…' : '—';
+    const counted = n => missing ? notYet : fmt(n);
+    const stageCount = k => a[k] ? '≈ '+fmt(s[k]+a[k]) : counted(s[k]);
+    const scope = waiting || t.errors ? 'Проверено '+fmt(checked)+' из '+fmt(t.total) : '';
+    const size = a.rows ? '≈ '+fmt(t.n+a.n) : counted(t.n);
+    const note = a.rows ? 'Учтено '+fmt(checked+a.rows)+' из '+fmt(t.total)+' съёмок' :
+      missing ? 'Сверка артикулов' : 'В ретуши · '+fmt(s.retouch)+' &nbsp; Брак · '+fmt(s.reject);
+    const site = !t.n ? notYet : fmt(s.site)+'<em> / '+fmt(t.n)+'</em>';
     $('#metrics').innerHTML =
-      metric('Съёмки', t.total, t.pending ? 'В очереди · '+t.pending : t.errors ? 'Неполные · '+t.errors : t.empty ? 'Без артикулов · '+t.empty : 'По текущему фильтру') +
-      metric('В работе', t.active, 'Незавершённые съёмки') +
-      metric('Завершены', t.finished, 'Все сданы или в браке', 'positive') +
-      metric(t.cards ? 'Артикулы и карточки' : 'Артикулы', t.n, 'В ретуши · '+fmt(s.retouch)+' &nbsp; Брак · '+fmt(s.reject)) +
-      metric('На сайте', fmt(s.site)+'<em> / '+fmt(t.n)+'</em>', t.n ? pct(s.site,t.n)+'% от общего числа' : 'Нет данных', 'positive');
+      metric('Съёмки', t.total || (missing ? notYet : 0), scope || (t.empty ? 'Без артикулов · '+t.empty : 'По текущему фильтру')) +
+      metric('В работе', counted(t.active), scope ? 'По проверенным съёмкам' : 'Незавершённые съёмки') +
+      metric('Завершены', counted(t.finished), scope ? 'По проверенным съёмкам' : 'Все сданы или в браке', missing ? '' : 'positive') +
+      metric(t.cards ? 'Артикулы и карточки' : 'Артикулы', size, note) +
+      metric('На сайте', site, t.n ? scope ? 'По проверенным съёмкам' : pct(s.site,t.n)+'% от общего числа' :
+        waiting ? 'Проверяю файлы' : 'Нет данных', t.n ? 'positive' : '');
     const strip = stageKeys.filter(k=>s[k]).map(k => '<i class="tone-'+k+'" style="flex:'+s[k]+'" title="'+stages[k]+' · '+s[k]+'"></i>').join('');
     $('#info').innerHTML = (strip ? '<div class="strip">'+strip+'</div>' : '') + '<div class="legend">'+
-      stageKeys.map(k => '<button data-stage="'+k+'" aria-pressed="'+(k === filter.stage)+'" title="Показать съёмки с артикулами на этапе «'+stages[k]+'»"><i class="tone-'+k+'"></i>'+stages[k]+' <b>'+fmt(s[k])+'</b></button>').join('')+'</div>';
+      stageKeys.map(k => '<button data-stage="'+k+'" aria-pressed="'+(k === filter.stage)+'" title="Показать съёмки с артикулами на этапе «'+stages[k]+'»"><i class="tone-'+k+'"></i>'+stages[k]+' <b>'+stageCount(k)+'</b></button>').join('')+'</div>';
   }
   function detail(r, selected) {
-    if (r.status === 'pending') return '<p>Съёмка в начале очереди. Читаю папки и карточки…</p>';
+    if (r.status === 'pending') {
+      if (!r.items.length) return '<p>Съёмка в начале очереди. Читаю папки и карточки…</p>';
+      return '<p>Найдены артикулы. Этапы уточняются.</p><p>'+r.items.map(a=>esc(a.code)).join(' · ')+'</p>';
+    }
     let text = r.issues.size ? '<p class="notice">Не удалось прочитать все данные. Проверьте разделы «'+esc([...r.issues].join('», «'))+'». Съёмка исключена из итогов по артикулам.</p>' : '';
     if (!r.items.length) return text + '<p>Не нашлось папок с кодами артикулов или заполненных карточек.</p>';
     const list = selected ? r.items.filter(a=>a.stage===selected) : r.items;
@@ -709,21 +878,38 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
   }
   function rowHTML(r) {
     const n = r.items.length, done = r.counts.site || 0;
-    const total = r.status !== 'pending' ? fmt(n) : r.expected ? '<span title="По последней сводке витрины">≈ '+fmt(r.expected)+'</span>' : '…';
+    const estimate = value => '<span class="estimate" title="Предварительно, идёт сверка">≈ '+fmt(value)+'</span>';
+    const total = r.status !== 'pending' ? fmt(n) : r.preview ? estimate(r.preview.n) : '…';
+    const status = r.status !== 'pending' ? statusText[r.status] : reader.inFlight.has(r) ? 'Сверяю…' :
+      r.items.length ? 'Уточняю этапы…' : 'В очереди';
     const key = esc(r.id), visible = expanded.has(r.id), active = expanded.get(r.id);
-    const count = k => '<td class="c-'+k+'">'+(r.counts[k] || '<span class="dash">—</span>')+'</td>';
+    const count = k => '<td class="c-'+k+'">'+(r.preview?.[k] ? estimate(r.preview[k]) : r.counts[k] || '<span class="dash">—</span>')+'</td>';
     const group = r.roots.some(x=>x.role==='source') ? '' : r.roots.some(x=>x.role==='archive') ? 'В архиве' : 'Без исходников';
-    const meter = n ? '<b>'+done+'</b> из '+n+'<div class="meter"><div style="width:'+pct(done,n)+'%"></div></div>' : '—';
+    const meter = r.status === 'pending' ? '…' : r.status === 'error' ? 'Не проверено' :
+      n ? '<b>'+done+'</b> из '+n+'<div class="meter"><div style="width:'+pct(done,n)+'%"></div></div>' : '—';
     const common = '<tr class="shoot'+(visible?' opened':'')+'" data-key="'+key+'">' +
       '<td class="c-day"><button data-toggle aria-expanded="'+visible+'" aria-label="'+(times ? 'Даты этапов' : 'Артикулы')+' · '+esc(r.name)+'">'+arrow+shortDate(r.day)+'</button></td>' +
       '<td class="c-name">'+nameLink(r,active)+(group ? '<small>'+group+'</small>' : '')+'</td>';
     if (times) return common + timingCells(r,limits,esc)+'</tr>' +
       (visible ? '<tr data-key="'+key+'"><td class="detail" colspan="'+columns.length+'">'+timingDetails(r,esc)+'</td></tr>' : '');
-    return common+'<td class="c-status"><span class="status tone-'+r.status+'"><i></i>'+statusText[r.status]+'</span></td>'+
+    return common+'<td class="c-status"><span class="status tone-'+r.status+'"><i></i>'+status+'</span></td>'+
       '<td class="c-n">'+total+'</td>'+
       ['source','approval','retouch','review','rework','reject'].map(count).join('')+
       '<td class="c-site">'+meter+'</td></tr>' +
       (visible ? '<tr data-key="'+key+'"><td class="detail" colspan="'+columns.length+'">'+detail(r,r.counts[active]?active:'')+'</td></tr>' : '');
+  }
+  function feedback() {
+    if (!busy) {
+      $('#feedback').textContent = updated ? 'Обновлено в '+new Date(updated).toLocaleTimeString('ru-RU', {hour:'2-digit',minute:'2-digit'}) : '';
+      return;
+    }
+    const {folders,cards,last} = reader.progress;
+    const wait = Math.floor((Date.now()-last)/1000);
+    const n = [...reader.rows.values()].filter(r=>r.status !== 'pending').length;
+    const stage = reader.phase || 'Сверено съёмок · '+n+' из '+reader.rows.size;
+    const details = api.slow?.() ? 'Диск ограничил скорость' : wait >= 10 ? 'Жду ответ Диска '+wait+' с' :
+      'Прочитано папок · '+fmt(folders)+(cards ? '  ·  Отборов · '+cards : '');
+    $('#feedback').textContent = stage+'\n'+details;
   }
   function render() {
     if (!open) return;
@@ -755,13 +941,14 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     const t = totals(view), pending = rows.filter(r=>r.status==='pending').length;
     const warnings = [...(reader?.warnings || [])];
     let warning = issue;
-    if (busy && pending && !issue) warning += ' Итоги по этапам обновляются по мере проверки папок. Раскройте съёмку, чтобы проверить её раньше.';
+    if (busy && !issue && (pending || reader.hasHistory)) warning += times ? 'Даты и интервалы уточняются по мере чтения съёмок.' :
+      '≈ означает предварительную оценку. '+(reader.hasHistory ? 'Итоги уточняются с учётом истории сдач в 05.' :
+      'Сдачу подтверждаем по файлам.')+' Раскройте нужную съёмку, чтобы проверить её раньше.';
     if (warnings.length) warning += ' Не все папки прочитаны ('+warnings.join(', ')+'). Итоги предварительные.';
     if (t.errors) warning += ' Съёмок с неполными данными — '+t.errors+'. Их артикулы не входят в итоги.';
     $('#warning').textContent = warning;
     $('#warning').hidden = !warning;
-    $('#feedback').textContent = busy ? (reader.phase ? reader.phase+'…' : 'Сверяю съёмки · '+(rows.length-pending)+' из '+rows.length) :
-      updated ? 'Обновлено в '+new Date(updated).toLocaleTimeString('ru-RU', {hour:'2-digit',minute:'2-digit'}) : '';
+    feedback();
     $('#refresh').disabled = busy;
     $('#plans').hidden = !times;
     $('#info').hidden = times;
@@ -789,6 +976,7 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     if (!timer && open) timer = setTimeout(()=>{timer = null; render();}, 180);
   }
   async function load(fresh) {
+    clearInterval(pulse);
     reader?.cancel();
     api = getAPI(fresh);
     issue = ''; updated = 0;
@@ -803,20 +991,25 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     const mine = reader = catalogReader(api, schedule, queue => {
       const i = queue.findIndex(r=>expanded.has(r.id));
       if (i>=0) return i;
-      const p = queue.findIndex(r=>inPeriod(r, filter) && (!filter.q || r.id.includes(filter.q)));
+      const p = queue.findIndex(r=>inPeriod(r, filter) && (!filter.type || filter.type === r.type) && (!filter.q || r.id.includes(filter.q)));
       return Math.max(p,0);
     });
-    render();
-    try { await mine.run(); if (reader===mine) updated = Date.now(); }
+    try {
+      const run = mine.run();
+      render();
+      pulse = setInterval(feedback, 1000);
+      await run;
+      if (reader===mine) updated = Date.now();
+    }
     catch (e) { if (reader === mine && e !== stopped) issue = 'Сверка прервалась. Обновите сводку.'; }
-    finally { if (reader === mine) { busy = false; render(); } }
+    finally { if (reader === mine) { clearInterval(pulse); busy = false; render(); } }
   }
   function reset() { filter = blank(); $('.search input').value = ''; expanded.clear(); }
   function close(clear = false) {
     open = false; panel.hidden = true;
     $('#show').setAttribute('aria-pressed','false');
     $('#back').setAttribute('aria-pressed','true');
-    clearTimeout(timer); timer = null;
+    clearTimeout(timer); timer = null; clearInterval(pulse);
     if (clear || busy) {
       reader?.cancel(); api = reader = null; updated = 0; busy = false;
       $('#rows').replaceChildren(); $('#metrics').replaceChildren(); $('#info').replaceChildren();
