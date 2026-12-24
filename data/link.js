@@ -24,7 +24,7 @@
     link.setAttribute('aria-busy', 'true');
     link.textContent = 'Открываю…';
     const script = document.createElement('script');
-    script.src = new URL('content-pulse-data.user.js?v=1.2.2', link.href).href;
+    script.src = new URL('content-pulse-data.user.js?v=1.2.3', link.href).href;
     script.dataset.open = 'true';
     script.onload = script.onerror = () => {
       link.removeAttribute('aria-busy');

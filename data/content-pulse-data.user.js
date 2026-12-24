@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Content Pulse · Данные
-// @version      1.2.2
+// @version      1.2.3
 // @match        https://barinskim-cmyk.github.io/content-pulse/*
 // @run-at       document-idle
 // @grant        none
@@ -211,11 +211,83 @@ function markMatches(rows) {
       if (missing.size<2) continue;
       for (const b of group) {
         if (a===b || b.items.length!==b.counts.site || !b.items.every(x=>missing.has(norm(x.code)))) continue;
+        if (typeof shootKindConflict==='function' && shootKindConflict(a.name,b.name)) continue;
         (a.similar??=new Set()).add(b.name);
         (b.similar??=new Set()).add(a.name);
       }
     }
   }
+}
+
+// У одного артикула могут быть независимые предметная и модельная выдачи.
+// Марка, буква ретушёра, номер лука и количество кадров тип не определяют.
+function shootKindInfo(...values) {
+  let model=false, product=false;
+  const visited=new Set();
+  function add(value,canonical=true) {
+    if (model && product || !value) return;
+    if (typeof value==='string') {
+      if (canonical && value==='product') { product=true; return; }
+      if (canonical && value==='model') { model=true; return; }
+      // Не принимаем за признак типа бренд, например Philippe Model.
+      const words=value.normalize('NFC').toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u);
+      for (let i=0;i<words.length;i++) {
+        const w=words[i];
+        if (w==='модель' || w==='модельная' || w==='моделька' ||
+            (w==='модели' && words[i-1]==='на')) model=true;
+        if (w==='предметка' || w==='предметная') product=true;
+      }
+    } else if (typeof value==='object' && !visited.has(value)) {
+      visited.add(value);
+      if (Array.isArray(value)) {
+        for (const item of value) add(item,canonical);
+      } else if (value.kind==='model' || value.kind==='product') {
+        // Явная подпапка артикула отделена при чтении выдачи в чужой съёмке.
+        add(value.kind);
+      } else {
+        for (const key of ['shoot','path','name']) if (typeof value[key]==='string') add(value[key],false);
+      }
+    }
+  }
+  for (const value of values) add(value);
+  const kinds=[];
+  if (model) kinds.push('model');
+  if (product) kinds.push('product');
+  return {kind:kinds.length===1?kinds[0]:'',mixed:kinds.length>1,kinds};
+}
+
+function shootKind(...values) { return shootKindInfo(...values).kind; }
+function shootKindConflict(a,b) {
+  const left=shootKind(a),right=shootKind(b);
+  return !!left && !!right && left!==right;
+}
+function shootKindLabel(...values) {
+  const {kind,mixed}=shootKindInfo(...values);
+  return mixed?'Смешанные типы съёмки':kind==='model'?'Модель':kind==='product'?'Предметка':'Тип не указан';
+}
+
+function shootKindPair(c) {
+  function side(shoot,refs,frames) {
+    const sources=Array.isArray(refs)?refs:[];
+    const typed=sources.filter(r=>(r?.kind==='model' || r?.kind==='product') &&
+      typeof r.path==='string' && r.path).sort((a,b)=>b.path.length-a.path.length);
+    if (!typed.length) return shootKindInfo(shoot,sources,frames);
+    const evidence=sources.slice();
+    if (typed.length!==sources.length) evidence.push(shoot);
+    for (const f of Array.isArray(frames)?frames:[]) {
+      const path=typeof f==='string'?f:f?.path;
+      const ref=typeof path==='string' && typed.find(r=>path===r.path || path.startsWith(r.path+'/'));
+      // Ссылка уже задаёт тип. Внутри неё учитываем только новые признаки
+      // в подпапках и на самих кадрах, без повторного чтения имени родителя.
+      evidence.push(ref?{path:path.slice(ref.path.length)}:f);
+    }
+    return shootKindInfo(evidence);
+  }
+  const left=side(c?.shoot,c?.left,c?.data?.left);
+  const right=side(c?.other,c?.right,c?.data?.right);
+  const mixed=left.mixed || right.mixed;
+  const conflict=!!left.kind && !!right.kind && left.kind!==right.kind;
+  return {left,right,conflict,mixed,reason:mixed?'Смешанные типы съёмки':conflict?'Другой тип съёмки':''};
 }
 
 // Узкая граница с Content Pulse. Не вызываем загрузку витрины, сверку или запись сводок.
@@ -249,7 +321,17 @@ function catalogAPI(fresh) {
   const fields=['path','_embedded.total','_embedded.offset',...properties.map(k=>'_embedded.items.'+k)].join(',');
   // Отдельная очередь истории без вложенных постановок. На личном Диске
   // читаем ровно те поля, которые попадут в сверку, и проверяем каждую страницу.
-  const historyList = path => disk.bg(3, async () => {
+  // Пока сводка непрерывно занимает очередь, одна папка истории может
+  // читаться наравне с ней. Для остальных сохраняем фоновую очередь.
+  let historyPriority=false;
+  const historyList = async path => {
+    const stats=disk.bgStat?.();
+    const advance=!historyPriority && stats && !stats.slow && (stats.run>=3 || stats.queued>0);
+    if (advance) historyPriority=true;
+    try { return await disk.bg(advance?1:3,()=>historyPage(path)); }
+    finally { if (advance) historyPriority=false; }
+  };
+  const historyPage = async path => {
     const limit=500;
     const check=()=>{
       if (closed || !current() || window.CP!==cp || window.CPDisk!==disk ||
@@ -339,7 +421,7 @@ function catalogAPI(fresh) {
           a.name?.normalize('NFC')!==b.name?.normalize('NFC') || keys.some(k=>a[k]!==b[k])) invalid();
     }
     return {items,total};
-  });
+  };
   return {
     catalog, roots, current, letters, parallel: 5,
     close() { closed = true; },
@@ -424,8 +506,8 @@ function catalogReader(api, changed, priority) {
   const history = [], loose = new Map(), pendingReads = [];
   // Указатели для вкладки сверки остаются в оперативной памяти и не требуют запросов.
   const siteRefs=[], retouchRefs=[], retouchHistory=[];
-  const keepSite=(code,shoot,path,file)=>{
-    if (code && path) siteRefs.push({code,shoot,path,...(file?{file:true,sha256:file.sha256,md5:file.md5}:{})});
+  const keepSite=(code,shoot,path,file,extra)=>{
+    if (code && path) siteRefs.push({code,shoot,path,...extra,...(file?{file:true,sha256:file.sha256,md5:file.md5}:{})});
   };
   const width = Math.min(5, api.parallel || 3);
   let activeReads = 0;
@@ -562,6 +644,20 @@ function catalogReader(api, changed, priority) {
     // Дочитываем только новые пути и завершаем строку после окончания поиска.
     if (!work.has(row)) work.set(row,{ facts:collectArticles(), cursor:0, ambiguous:[] });
     const job = work.get(row), facts = job.facts;
+    const expected = typeof shootKindInfo==='function' && shootKindInfo({name:row.name}).kind;
+    function recordSite({item,path,p,role,origin,downloaded,file,conflict}) {
+      if (conflict) {
+        // Код совпал, но подпапка или кадр относится к другой выдаче.
+        // Оставляем его для сверки без зачёта в статусе и сроках съёмки.
+        orphan(item,path);
+        keepSite(item.code,'',file?.path || path,file,{kind:conflict.kind,originalShoot:row.name});
+        return;
+      }
+      if (role==='site') keepSite(item.code,row.name,file?.path || path,file);
+      facts.note(item.code,'site',origin,item.letter);
+      datedDrop(row.times,'site',p,item.code,role==='ready');
+      if (role==='site') stamp(row.times,'download',downloaded,item.code);
+    }
     let rootPath;
     async function read(path, role, depth, unit, origin, downloaded) {
       if (depth > 12) { row.issues.add(rootText[role]); return; }
@@ -587,21 +683,40 @@ function catalogReader(api, changed, priority) {
         }
       }
       if (stage === 'site') {
-        const record = (item,file) => {
-          if (!item.code) return;
-          if(role==='site') keepSite(item.code,row.name,file?.path || path,file);
-          facts.note(item.code,'site',origin,item.letter);
-          datedDrop(row.times,'site',role==='ready' ? path : rootPath,item.code,role==='ready');
-          if (role==='site') stamp(row.times,'download',downloaded,item.code);
-        };
-        if (unit && entries.some(media)) { record(unit); return; }
-        if (!unit) for (const file of entries.filter(media)) {
-          const item=fileCode(row.name,file.name);
-          if (/^(\d)\1{3,6}(?!\d)/.test(file.name) && item.code) {
+        const files=entries.filter(media);
+        const source={path,p:role==='ready'?path:rootPath,role,origin,downloaded};
+        // Учитываем признаки только внутри этой съёмки. Имя каталога и папки
+        // над ней не меняют тип конкретного артикула.
+        const local=role==='site' && expected && files.length && shootKindInfo({path:path.slice(rootPath.length+1)});
+        // Ссылка на папку при сверке раскрывается рекурсивно. Если рядом с
+        // фото есть подпапки, разбираем их отдельно, не подмешивая к кадрам.
+        const nested=unit && local && entries.some(d=>d.type==='dir' && !skip(d.name) && !/^лишние кадры$/i.test(d.name));
+        const opposite=info=>info && (info.mixed || (info.kind && info.kind!==expected));
+        const disputed=new Set();
+        const frames=[];
+        for (const file of files) {
+          const item=unit || fileCode(row.name,file.name);
+          if (!item.code) continue;
+          const info=local && shootKindInfo(local.kinds,{name:file.name});
+          if (opposite(info)) disputed.add(norm(item.code));
+          frames.push({item,file,info});
+        }
+        // Если все кадры согласуются с именем папки, оставляем одну ссылку
+        // на весь артикул. При разных типах нужны ссылки на отдельные файлы.
+        if (unit && files.length && !nested && (!disputed.size || frames.every(({info})=>
+            info.kind===local.kind && info.mixed===local.mixed))) {
+          recordSite({...source,item:unit,conflict:opposite(local) && local});
+          return;
+        }
+        for (const {item,file,info} of frames) {
+          // Нейтральный кадр рядом с явной выдачей другого типа сам по себе
+          // не подтверждает сдачу. У других артикулов своя проверка.
+          const conflict=disputed.has(norm(item.code)) && info.kind!==expected && info;
+          const record={...source,item,file,conflict};
+          if (!unit && /^(\d)\1{3,6}(?!\d)/.test(file.name)) {
             // Цифры в имени кадра наподобие 1111111.jpg сами по себе не доказывают код.
-            const p=role==='ready'?path:rootPath;
-            job.ambiguous.push({item,p,role,origin,downloaded,file});
-          } else record(item,file);
+            job.ambiguous.push(record);
+          } else recordSite(record);
         }
       }
       const sub=[];
@@ -655,12 +770,11 @@ function catalogReader(api, changed, priority) {
     if (!phase) {
       if(job.ambiguous.length) {
         const known=new Set(facts.list().filter(a=>!a.card).map(a=>norm(a.code)));
-        for (const {item,p,role,origin,downloaded,file} of job.ambiguous) if (known.has(norm(item.code))) {
-          if(role==='site') keepSite(item.code,row.name,file.path,file);
-          facts.note(item.code,'site',origin,item.letter);
-          datedDrop(row.times,'site',p,item.code,role==='ready');
-          if (role==='site') stamp(row.times,'download',downloaded,item.code);
-        }
+        job.ambiguous=job.ambiguous.filter(record=>{
+          if (!known.has(norm(record.item.code))) return true;
+          recordSite(record);
+          return false;
+        });
       }
       for(const source of warnings) row.issues.add(source);
       finish(row, facts.list());
@@ -815,7 +929,7 @@ function snapshotCache(api) {
     const roots = api.roots.map(r=>[r.role,r.path]).sort();
     const rules = (cp.rules || []).map(r=>[r.name,r.match,r.roles,r.codeRe?.source,r.codeRe?.flags]);
     // В ключе учитываем только поля, описывающие набор этапов и правила разбора.
-    return JSON.stringify([2,id,login,api.catalog,roots,Object.entries(settings.stageRoles || {}).sort(),
+    return JSON.stringify([3,id,login,api.catalog,roots,Object.entries(settings.stageRoles || {}).sort(),
       settings.archive,settings.approve,settings.retouch,settings.retouched,settings.site,
       settings.siteMore,rules,api.letters,window.cpRetoucherTags?.()]);
   }
@@ -1552,7 +1666,7 @@ function pairReviewFrames(left,right) {
 }
 
 // Источник фотографий на время открытой проверки. Никаких ссылок и путей в снимке отчёта.
-function reviewPhotos(api) {
+function reviewPhotos(api,{metadataOnly=false,known}={}) {
   const demo=typeof api.demoPreview==='function';
   const disk=demo ? null : window.CPDisk;
   const proxy='https://functions.yandexcloud.net/d4ehdtuc6j9c22657ru1';
@@ -1624,8 +1738,18 @@ function reviewPhotos(api) {
     const native=!demo && typeof disk.listDir==='function';
     // У catalogAPI.list уже есть своя очередь. При штатном listDir передаём размер
     // только для прямого доступа, чтобы получить подписанное превью из ответа Диска.
-    return memo(listings,path,96,()=>request(()=>native ?
-      disk.listDir(path,disk.hasProxy?.() ? null : size) : api.list(path),native));
+    return memo(listings,path,96,()=>request(async()=>{
+      const entries=await (native ? disk.listDir(path,metadataOnly || disk.hasProxy?.() ? null : size) : api.list(path));
+      if (!metadataOnly || !Array.isArray(entries)) return entries;
+      // Долгоживущий список сверки не должен удерживать подписанные адреса Диска.
+      const clean=entries.map(file=>{
+        if (!file) return null;
+        const {path,name,type,size,mime_type,md5,sha256}=file;
+        return {path,name,type,size,mime_type,md5,sha256};
+      });
+      if (entries.partial) clean.partial=true;
+      return clean;
+    },native));
   }
   async function list(ref) {
     check();
@@ -1664,7 +1788,7 @@ function reviewPhotos(api) {
         const {path,name,size,mime_type,md5,sha256}=file;
         const image=Object.freeze({path,name,size,mime_type,md5,sha256});
         found.add(path);
-        images.set(path,{image,preview:file.preview});
+        images.set(path,metadataOnly ? {image} : {image,preview:file.preview});
         result.push(image);
       }
     }
@@ -1681,6 +1805,7 @@ function reviewPhotos(api) {
   }
   async function blob(input) {
     check();
+    if (metadataOnly) throw unavailable();
     const record=images.get(input?.path);
     if (!record || !within(record.image.path)) throw unavailable();
     const {image,preview}=record;
@@ -1701,7 +1826,22 @@ function reviewPhotos(api) {
       return value;
     } catch { check();throw unavailable(); }
   }
-  return {list,blob,close};
+  // Для повторного показа достаточно уже проверенных путей. Подписанные
+  // ссылки для прямого доступа можно получить только новым чтением папки.
+  function restore(files) {
+    check();
+    if (!known || (!demo && !disk.hasProxy?.())) return false;
+    const records=files.map(f=>known(f.path));
+    if (!records.every((image,i)=>image && within(image.path) &&
+      image.sha256===files[i].sha256 && image.md5===files[i].md5)) return false;
+    for (const image of records) images.set(image.path,{image});
+    return true;
+  }
+  function previewSource() {
+    check();
+    return reviewPhotos(api,{known:path=>closed ? null : images.get(path)?.image});
+  }
+  return metadataOnly ? {list,close,previewSource} : {list,blob,close,restore};
 }
 
 // Проверка сдачи не влияет на этапы в сводке. Из 05 и активной 03 берём уже
@@ -1737,7 +1877,9 @@ async function findReviewCases(reader,current=()=>true,onProgress=()=>{}) {
     if (!index.has(k)) index.set(k,new Map());
     const groups=index.get(k);
     // У безымянной сдачи нет признака, позволяющего склеить разные пути.
-    const id=shoot ? 'name:'+norm(shoot) : 'path:'+ref.path;
+    const id=shoot ? 'name:'+norm(shoot) :
+      ref.file && ref.originalShoot ? 'files:'+JSON.stringify([ref.path.slice(0,ref.path.lastIndexOf('/')),ref.kind||'']) :
+      'path:'+ref.path;
     if (!groups.has(id)) groups.set(id,{code,shoot,ready:false,refs:new Map()});
     const group=groups.get(id);
     if (isReady) group.ready=true;
@@ -1810,8 +1952,12 @@ async function findReviewCases(reader,current=()=>true,onProgress=()=>{}) {
   for (const [k,groups] of leftIndex) {
     const candidates=siteIndex.get(k);
     for (const [id,g] of groups) {
-      if (candidates?.has(id)) continue;
       const base={code:g.code,shoot:g.shoot,ready:g.ready,left:refs(g)};
+      const named=candidates?.get(id);
+      if (named) {
+        const sameFolder={...base,right:refs(named),other:named.shoot,kind:'other'};
+        if (!shootKindPair(sameFolder).reason) continue;
+      }
       if (!candidates?.size) cases.push({...base,right:[],other:'',kind:'none'});
       else for (const candidate of candidates.values()) {
         cases.push({...base,right:refs(candidate),other:candidate.shoot,kind:candidate.shoot?'other':'loose'});
@@ -1830,7 +1976,9 @@ async function reviewLog(api) {
   const user=demo ? null : window.CP?.user;
   const subtle=demo ? null : window.crypto?.subtle;
   const keyOf=k=>typeof k==='string' && /^[a-f\d]{64}$/i.test(k) ? k.toLowerCase() : '';
-  const validChoice=c=>c==='same' || c==='different' || c==='reset';
+  const validChoice=(choice,reason)=>['same','different','reset'].includes(choice) &&
+    (reason===undefined || (choice==='different' && reason==='shootKind'));
+  const reasonField=reason=>reason===undefined ? {} : {reason};
   const pinned=url=>url===reviewEndpoint && /^https:\/\/functions\.yandexcloud\.net\/[A-Za-z0-9_-]+$/.test(url);
   const usable=k=>k?.type==='private' && k.extractable===false && k.algorithm?.name==='ECDSA' &&
     k.algorithm.namedCurve==='P-256' && k.usages?.length===1 && k.usages[0]==='sign';
@@ -1860,9 +2008,9 @@ async function reviewLog(api) {
     const map=new Map();
     for (const row of entries) {
       const key=keyOf(row?.key);
-      check(key && !map.has(key) && validChoice(row.choice) && Number.isSafeInteger(row.version) &&
+      check(key && !map.has(key) && validChoice(row.choice,row.reason) && Number.isSafeInteger(row.version) &&
         row.version>=1 && Number.isSafeInteger(row.at) && row.at>0);
-      map.set(key,{choice:row.choice,version:row.version,at:row.at});
+      map.set(key,{choice:row.choice,version:row.version,at:row.at,...reasonField(row.reason)});
     }
     return map;
   }
@@ -2130,27 +2278,29 @@ async function reviewLog(api) {
       return true;
     });
   }
-  async function set(rawKey,choice) {
+  async function set(rawKey,choice,reason) {
     const key=keyOf(rawKey);
-    if (viewer || !key || !validChoice(choice)) return false;
+    if (reason==='') reason=undefined;
+    if (viewer || !key || !validChoice(choice,reason)) return false;
     return run(async()=>{
       const version=(connected ? remote : local).get(key)?.version || 0;
       const conflict='Решение уже изменено. Проверьте новую версию';
       if (connected) {
         if (!signer || !ready) return unavailable('Сначала обновите общий журнал');
         ready=false;
-        const next=await request(signer,'set',{key,choice,version});
+        const next=await request(signer,'set',{key,choice,version,...reasonField(reason)});
         if (!next) {
           remote=await request(signer,'list');
           ready=true;
           problem=conflict;
           return false;
         }
-        check(next.get(key)?.choice===choice && next.get(key).version===version+1);
+        const saved=next.get(key);
+        check(saved?.choice===choice && saved.version===version+1 && saved.reason===reason);
         remote=next;
         ready=true;
       } else {
-        const entry={choice,version:version+1,at:Date.now()};
+        const entry={choice,version:version+1,at:Date.now(),...reasonField(reason)};
         if (!storage) { local.set(key,entry);return true; }
         const saved=await access(record=>{
           const latest=unpack(record.entries);
@@ -2226,7 +2376,7 @@ async function reviewLog(api) {
         catch { problem='Не удалось проверить личные решения. Перенос остановлен';return false; }
         if (local.size!==offered.size || [...offered].some(([key,entry])=>{
           const next=local.get(key);
-          return next?.version!==entry.version || next.choice!==entry.choice || next.at!==entry.at;
+          return next?.version!==entry.version || next.choice!==entry.choice || next.reason!==entry.reason || next.at!==entry.at;
         })) {
           problem='Личное решение изменено. Проверьте список и повторите перенос';
           return false;
@@ -2238,23 +2388,25 @@ async function reviewLog(api) {
         // Неполный ответ не должен превращать занятый ключ в свободный.
         for (const [key,old] of remote) {
           const entry=next.get(key);
-          check(entry && (entry.version>old.version || (entry.version===old.version && entry.choice===old.choice)));
+          check(entry && (entry.version>old.version ||
+            (entry.version===old.version && entry.choice===old.choice && entry.reason===old.reason)));
         }
         remote=next;
         ready=true;
       }
       if (!await unchanged() || !canShare()) return false;
       accept(await request(signer,'list'));
-      for (const [key,{choice}] of pending) {
+      for (const [key,{choice,reason}] of pending) {
         if (remote.has(key)) continue;
         if (!await unchanged() || !canShare()) return false;
-        const next=await request(signer,'set',{key,choice,version:0});
+        const next=await request(signer,'set',{key,choice,version:0,...reasonField(reason)});
         if (!next) {
           accept(await request(signer,'list'));
           problem='Общий журнал изменён. Проверьте список и повторите перенос';
           return false;
         }
-        check(next.get(key)?.version===1 && next.get(key).choice===choice);
+        const saved=next.get(key);
+        check(saved?.version===1 && saved.choice===choice && saved.reason===reason);
         accept(next);
       }
       return true;
@@ -2303,7 +2455,11 @@ function reviewOverlay(reader,cases) {
   const selected=[];
   for (const c of cases) {
     if (c?.conflict) delete c.conflict;
-    if (c?.choice==='same' && c.key && !c.partial) selected.push(c);
+    if (c?.choice==='same' && c.key && !c.partial) {
+      // Даже прежнее подтверждение не может закрыть модель предметкой или наоборот.
+      if (shootKindPair(c).reason) c.conflict=true;
+      else selected.push(c);
+    }
   }
   if (!selected.length) return new Map(original);
   try {
@@ -3386,6 +3542,7 @@ function makeHistoryView({host,api,log,esc}) {
     check();
     editing=true;
     controls();
+    $('progress').textContent='Жду список папок 00–05 в очереди Диска…';
     let update=0;
     const rows=await historyScan(api,()=>writable() && !stopping,(folders,files)=>{
       if (Date.now()<update) return;
@@ -3537,7 +3694,9 @@ async function reviewEvidence(api,c,photos) {
 
 function createReview({host,historyHost,tools,reader,esc,changed}) {
   const api=reader.api,demo=!!api.demoPreview;
-  const photos=reviewPhotos(api);
+  // Эта сверка живёт вместе с текущим чтением каталога. Здесь остаются
+  // только сведения о файлах, сравнения и выбор пользователя в этой вкладке.
+  const photos=reviewPhotos(api,{metadataOnly:true});
   let ready=false,closed=false,mode='',allow=()=>true,log,history,loading=false,cases,overlay=null;
   let section='all',selected,shown=[],revision=0,display,previewSource,batchSource;
   let saving=false,working=false,progress='',problem='',hint='',note='',pending=0;
@@ -3557,14 +3716,23 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     historyAccess=access;
   }
   const $=s=>host.querySelector(s),t=s=>tools.querySelector(s);
-  const title=c=>c.kind==='none'?'В 05 не найден':c.other || 'Без названия съёмки';
+  const title=c=>c.kind==='none'?'В 05 не найден':c.other || c.right[0]?.originalShoot || 'Без названия съёмки';
   const decided=c=>c.choice==='same' || c.choice==='different';
+  const kinds=c=>c.types || (c.types=shootKindPair(c));
+  const reason=c=>c.reason==='shootKind'?'Другой тип съёмки':kinds(c).reason;
+  const decision=c=>c.choice==='different' && c.reason==='shootKind'?'shootKind':c.choice;
+  function applyDecision(c) {
+    const record=c.key && !c.stale ? log.get(c.key) : null;
+    c.choice=record?.choice || null;
+    c.reason=record?.reason || '';
+  }
   const filters={
     all:['Все',()=>true],
     ready:['03 · Готово',c=>c.ready],
     candidate:['К проверке',c=>c.right.length && (!decided(c) || c.conflict)],
+    types:['Другой тип съёмки',c=>c.right.length && !!reason(c)],
     absent:['Не найдены в 05',c=>!c.right.length],
-    exact:['Совпали',c=>c.exact],
+    exact:['Совпали',c=>c.exact && !reason(c)],
     saved:['С решением',decided]
   };
   tools.innerHTML=`<span data-rv-status role="status">Открываю журнал…</span>
@@ -3602,7 +3770,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     if (!alive() || !log) return;
     if (cases) {
       for (const c of cases) {
-        c.choice=c.key && !c.stale ? log.get(c.key)?.choice : null;
+        applyDecision(c);
         delete c.conflict;
       }
       // Проверяем все притязания на один и тот же артикул до изменения сводки.
@@ -3633,7 +3801,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
         checkAccess();
         update();
         if (mode==='history' && !history) show(mode,allow);
-        if (visible() || (!readOnly() && log.any())) start();
+        if (visible() || log.any()) start();
       }
     }
   }
@@ -3689,7 +3857,8 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
       catch { c.data={left:[],right:[],partial:true,key:''}; }
       if (!alive()) return;
       c.key=c.data.key;c.partial=c.data.partial;
-      c.choice=c.key && log.get(c.key)?.choice;
+      c.types=shootKindPair(c);
+      applyDecision(c);
       stats(c);
     })();
     return c.work;
@@ -3725,6 +3894,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   }
   function release() {
     revision++;
+    if (selected && display?.picked && !selected.stale) selected.frame=display.ix.slice();
     savingSource?.close();
     previewSource?.close();previewSource=null;
     for (const f of display?.frames || []) if (f.url) URL.revokeObjectURL(f.url);
@@ -3766,20 +3936,30 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   async function visual(c,source,valid,keep) {
     await prepare(c);
     if (!valid()) return;
-    // Повторно запрашиваем актуальные метаданные при открытии пары.
-    const data=await reviewEvidence(api,c,source);
+    // У завершённой пары повторно показываем результат, а не пересчитываем
+    // хеши. Превью всегда загружаются заново и живут только до release().
+    const saved=keep && c.inspected && c.match && !c.stale && !c.partial ? c.data : null;
+    const restored=saved && source.restore?.(saved.left.concat(saved.right));
+    const clone=({missing,...file})=>file;
+    const data=restored ? {...saved,left:saved.left.map(clone),right:saved.right.map(clone)} :
+      await reviewEvidence(api,c,source);
     if (!valid()) return;
     if (data.key!==c.key || data.partial) {
       c.stale=true;
       c.key='';c.partial=true;c.choice=null;c.exact=false;c.match=null;update();
       if (!valid()) return;
-    }
+    } else c.inspected=true;
     const left=data.left,right=data.right, frames=left.concat(right);
-    const pairs=pairReviewFrames(left,right).pairs;
-    for (const {i,j} of pairs) left[i].skipHash=right[j].skipHash=true;
+    const reuse=saved && c.checked && !c.stale && (restored || !!c.key) &&
+      [saved.left,saved.right].every((side,k)=>side.length===(k?right:left).length &&
+        side.every((file,i)=>!file.missing && file.path===(k?right:left)[i].path));
+    const pairs=reuse ? c.match.pairs : pairReviewFrames(left,right).pairs;
+    if (reuse) for (const f of frames) f.skipHash=true;
+    else for (const {i,j} of pairs) left[i].skipHash=right[j].skipHash=true;
     const first=pairs[0];
-    const ix=first?[first.i,first.j]:[0,0];
-    if (keep) display={left,right,frames,ix,busy:true};
+    const picked=!!(keep && !c.stale && c.frame && left[c.frame[0]] && (!right.length || right[c.frame[1]]));
+    const ix=picked ? c.frame.slice() : first?[first.i,first.j]:[0,0];
+    if (keep) display={left,right,frames,ix,picked,busy:true};
     else if (!data.key) return;
     if (keep) card();
     // Сначала показываем два сравниваемых кадра. Остальные ракурсы
@@ -3798,7 +3978,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     }
     await Promise.all([worker(),worker()]);
     if (!valid()) return;
-    if (!c.stale) {
+    if (!c.stale && !reuse) {
       c.data={...data,left:left.map(copy),right:right.map(copy)};
       c.checked=true;
       stats(c);
@@ -3817,7 +3997,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     if (!c) {card();return;}
     const v=revision;
     const valid=()=>visible() && v===revision && selected===c;
-    previewSource=reviewPhotos(api);
+    previewSource=photos.previewSource?.() || reviewPhotos(api);
     visual(c,previewSource,valid,true).catch(()=>{
       if (valid()) {c.stale=true;c.partial=true;c.exact=false;c.match=null;c.key='';update();}
     });
@@ -3851,7 +4031,9 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     const i=display?.ix[k],f=files?.[i];
     const short=path=>path.startsWith(api.catalog+'/')?path.slice(api.catalog.length+1):path;
     const paths=(k?c.right:c.left).map(r=>'<div>'+esc(short(r.path))+'</div>').join('');
-    const label=k?'05 · Сайт':'03 · Ретушь'+(c.ready?' / Готово':'');
+    const type=k?kinds(c).right:kinds(c).left;
+    const label=(k?'05 · Сайт':'03 · Ретушь'+(c.ready?' / Готово':''))+
+      (type.kinds.length?' · '+shootKindLabel(type.kinds):'');
     const heading=k?title(c):c.shoot;
     const thumb=(x,j)=>`<button data-side="${k}" data-frame="${j}" aria-label="Кадр ${j+1}"
       aria-pressed="${i===j}" title="${esc(x.name)}">${x.url?'<img alt="" src="'+esc(x.url)+'">':j+1}</button>`;
@@ -3876,11 +4058,15 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     const usable=!readOnly() && c.key && !cases.partial && !c.partial && !c.stale && !saving && display && !display.busy;
     const visualReady=display && !display.busy && display.left.some(f=>f.url) && display.right.some(f=>f.url);
     const enabled=usable && (visualReady || c.exact);
-    const choice=(value,text)=>`<button data-choice="${value}" aria-pressed="${c.choice===value}"
-      ${(value==='reset'?usable && decided(c):enabled && value!==c.choice)?'':'disabled'}>${text}</button>`;
-    const explain=pending && c.choice==='same'?'Проверяю другие совпадения до изменения сводки.':
+    const mismatch=kinds(c).reason;
+    const choice=(value,text)=>`<button data-choice="${value}" aria-pressed="${decision(c)===value}"
+      ${(value==='reset'?usable && decided(c):enabled && value!==decision(c) && !(value==='same' && mismatch))?'':'disabled'}>${text}</button>`;
+    const explain=c.stale?'Изменился состав папок. Обновите сводку.':
+      c.reason==='shootKind'?'Отмечено как другой тип съёмки. Предметка и модель учитываются отдельно.':
+      kinds(c).conflict?'Другой тип съёмки. В 03 — '+shootKindLabel(kinds(c).left.kind).toLowerCase()+', в 05 — '+shootKindLabel(kinds(c).right.kind).toLowerCase()+'. Сдача для 03 не подтверждена.':
+      mismatch && c.right.length?'В выдаче смешаны типы съёмки. Проверьте кадры отдельно. Целиком зачесть эту пару нельзя.':
+      pending && c.choice==='same'?'Проверяю другие совпадения до изменения сводки.':
       c.conflict?'Есть пересечение с другим подтверждением или этапом. Итоги не изменены.':
-      c.stale?'Изменился состав папок. Обновите сводку.':
       cases.partial?'Часть папок не прочитана. Прежде чем делать выводы, обновите сводку.':
       !c.right.length?'В 05 нет выдачи с этим артикулом. Проверьте код и имя папки.':
       c.partial?'Часть файлов не удалось проверить. Решение недоступно.':
@@ -3892,10 +4078,10 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     const m=c.match;
     const detail=m && c.right.length && !c.stale?'Точных пар · '+m.exact+'   Похожих · '+m.similar+'   Кадров без пары · '+m.unmatched:'';
     const html=`<div class="rv-caption"><b>${esc(c.code)}</b>
-      <span data-match class="${c.exact?'rv-ok':''}">${esc(label)}</span><small>${detail}</small></div>
+      <span data-match class="${c.exact && !reason(c)?'rv-ok':''}">${esc(label)}</span><small>${detail}</small></div>
       <div class="rv-compare">${column(c,0)}${column(c,1)}</div>
-      <div class="rv-answer">${readOnly()?'':'<div>'+choice('same','Одна съёмка')+choice('different','Другая съёмка')+choice('reset','Отменить решение')+'</div>'}
-      <p class="${c.conflict || c.stale?'rv-warn':''}">${explain}</p></div>`;
+      <div class="rv-answer">${readOnly()?'':'<div>'+choice('same','Одна съёмка')+choice('different','Другая съёмка')+choice('shootKind','Другой тип съёмки')+choice('reset','Отменить решение')+'</div>'}
+      <p class="${c.conflict || c.stale || mismatch?'rv-warn':''}">${explain}</p></div>`;
     if (html===lastCard) return;
     lastCard=html;
     const open=Array.from(box.querySelectorAll('details'),item=>item.open);
@@ -3934,7 +4120,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     // Ответ на фоновый запрос не должен убирать кнопку из-под курсора
     // между нажатием и отпусканием мыши.
     const nodes=shown.map(c=>{
-      const text=c.stale?'Обновите данные':c.conflict?'Конфликт':decided(c)?c.choice==='same'?'Подтверждено':'Разные съёмки':
+      const text=c.stale?'Обновите данные':c.right.length && reason(c)?reason(c):c.conflict?'Конфликт':decided(c)?c.choice==='same'?'Подтверждено':'Разные съёмки':
         !c.right.length?'Нет в 05':c.label || (c.other?'Другая папка':'Без съёмки');
       let button=buttons.get(c);
       if (!button) {
@@ -3948,7 +4134,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
       button.setAttribute('aria-pressed',String(selected===c));
       const badge=button.querySelector('small');
       if (badge.textContent!==text) badge.textContent=text;
-      badge.className=!c.conflict && !c.stale && (c.exact || c.choice==='same')?'rv-ok':'';
+      badge.className=!c.conflict && !c.stale && !reason(c) && c.choice!=='different' && (c.exact || c.choice==='same')?'rv-ok':'';
       return button;
     });
     if (nodes.length!==q.children.length || nodes.some((node,i)=>q.children[i]!==node)) {
@@ -3958,9 +4144,11 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     card();
   }
   async function save(c,value) {
-    if (readOnly() || !c?.key || c.stale || !alive() || saving || cases.partial || !['same','different','reset'].includes(value)) return;
+    if (readOnly() || !c?.key || c.stale || !alive() || saving || cases.partial || !['same','different','reset','shootKind'].includes(value)) return;
+    if (value==='same' && kinds(c).reason) return;
     const v=revision,key=c.key;
-    const source=savingSource=reviewPhotos(api);
+    // Перед записью заново читаем обе стороны, обходя все списки этой вкладки.
+    const source=savingSource=reviewPhotos(api,{metadataOnly:true});
     await action(async()=>{
       try {
         let check;
@@ -3973,7 +4161,8 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
         if (!check?.key || check.key!==key || key!==c.key) {
           c.stale=true;c.partial=true;c.exact=false;c.match=null;c.key='';return false;
         }
-        return await log.set(key,value);
+        if (value==='same' && shootKindPair({...c,data:check}).reason) return false;
+        return value==='shootKind' ? await log.set(key,'different','shootKind') : await log.set(key,value);
       } finally {source.close();savingSource=null;}
     });
   }
@@ -4033,13 +4222,14 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     clearTimeout(paintId);
     photos.close();savingSource?.close();history?.close();log?.close();
     host.onclick=null;host.replaceChildren();tools.replaceChildren();historyHost.replaceChildren();
-    selected=cases=overlay=null;
+    shown=[];selected=cases=overlay=null;
   }
   return {show,hide,close,rows:()=>alive()?overlay:null,
     note:()=>alive()?(log?.connected() && /Нет ответа|ожидает обновления/.test(log.status())?
       'Нет ответа общего журнала. Показаны данные без ручных подтверждений.':note):'',
-    catalogReady(){ ready=true;if (visible() || (!readOnly() && log?.any())) start(); },
+    catalogReady(){ ready=true;if (visible() || log?.any()) start(); },
     catalogFailed(){problem='Чтение каталога прервалось. Нажмите «Обновить».';paint();},
+    hasReview:()=>alive() && (loading || !!cases),
     maintaining:()=>history?.maintaining() || false};
 }
 
@@ -4191,9 +4381,10 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     $('#info').innerHTML = (strip ? '<div class="strip">'+strip+'</div>' : '') + '<div class="legend">'+
       stageKeys.map(k => '<button data-stage="'+k+'" aria-pressed="'+(k === filter.stage)+'" title="Показать съёмки с артикулами на этапе «'+stages[k]+'»"><i class="tone-'+k+'"></i>'+stages[k]+' <b>'+stageCount(k)+'</b></button>').join('')+'</div>';
   }
-  function hint(a) {
+  function hint(a,shoot) {
+    const otherKind=name=>typeof shootKindConflict==='function' && shootKindConflict(shoot,name);
     const other=a.otherShoots?.length ? '<div class="candidate">Код сдан в другой съёмке. Здесь сдача не подтверждена.'+
-      a.otherShoots.map(name=>'<div>'+esc(name)+'</div>').join('')+'</div>' : '';
+      a.otherShoots.map(name=>'<div>'+(otherKind(name)?'Другой тип съёмки · '+shootKindLabel(name)+' · ':'')+esc(name)+'</div>').join('')+'</div>' : '';
     if (!a.candidate) return other;
     const caption='Есть код в 05 без имени съёмки. Проверьте привязку.';
     return '<div class="candidate">'+caption+(a.alternatives || []).map(p=>'<div>'+esc(p)+'</div>').join('')+'</div>'+other;
@@ -4211,7 +4402,7 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     const chip = (k,label,n) => '<button data-pick="'+k+'" aria-pressed="'+(k===selected)+'">'+label+' <b>'+n+'</b></button>';
     return text+'<div class="picks">'+chip('','Все',r.items.length)+stageKeys.filter(k=>r.counts[k]).map(k=>chip(k,stages[k],r.counts[k])).join('')+'</div>' +
       '<table class="articles" aria-label="Артикулы съёмки '+esc(r.name)+'"><thead><tr><th>'+(r.items[0].card?'Карточка':'Артикул')+'</th><th>Текущий этап</th><th>Ретушёр</th><th>По каким данным</th></tr></thead><tbody>'+
-      list.map(a=>'<tr'+(filter.q && norm(a.code).includes(filter.q)?' class="hit"':'')+'><td>'+esc(a.code)+'</td><td><i class="tone-'+a.stage+'"></i>'+stages[a.stage]+'</td><td>'+esc(a.letter || '—')+'</td><td>'+esc(a.source)+(a.unconfirmed?' · В карточке есть отметка о сдаче, файлы не подтверждены':'')+hint(a)+'</td></tr>').join('')+'</tbody></table>';
+      list.map(a=>'<tr'+(filter.q && norm(a.code).includes(filter.q)?' class="hit"':'')+'><td>'+esc(a.code)+'</td><td><i class="tone-'+a.stage+'"></i>'+stages[a.stage]+'</td><td>'+esc(a.letter || '—')+'</td><td>'+esc(a.source)+(a.unconfirmed?' · В карточке есть отметка о сдаче, файлы не подтверждены':'')+hint(a,r.name)+'</td></tr>').join('')+'</tbody></table>';
   }
   function nameLink(r,active) {
     const dest = destination(r,active || filter.stage);
@@ -4415,6 +4606,14 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     if (previousReport && !live && busy) return;
     if (!timer && open) timer = setTimeout(()=>{timer = null; render();}, 180);
   }
+  // Проверяем также замену идентификатора на том же объекте пользователя.
+  // Переход в редактор при неизменном аккаунте и каталоге не меняет сессию.
+  function sessionAPI(source) {
+    if (!source || demo) return source;
+    const cp=window.CP,user=cp?.user,uid=user?.uid,login=user?.login,catalog=source.catalog;
+    return {...source,current:()=>source.current() && source.catalog===catalog &&
+      window.CP===cp && cp?.user===user && user?.uid===uid && user?.login===login};
+  }
   async function load(fresh) {
     clearInterval(pulse);
     disposeReview();
@@ -4427,7 +4626,7 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     oldCache?.cancel(); cache=null;
     previousReport=null;
     reader?.cancel();
-    api = getAPI(fresh);
+    api = sessionAPI(getAPI(fresh));
     issue = ''; updated = 0;
     if (!api || !api.roots.length) {
       $('#catalog').textContent = '';
@@ -4514,7 +4713,10 @@ function mount({ getAPI, demo = false, autoOpen = false }) {
     $('#show').setAttribute('aria-pressed','true');
     $('#back').setAttribute('aria-pressed','false');
     $('#show').focus({preventScroll:true});
-    if (!reader || (!busy && Date.now() - updated > 60000 && !reviewer?.maintaining())) load(false);
+    // Уже начатый поиск расхождений и его результаты сохраняются до явного
+    // обновления или смены аккаунта/каталога. Для остальных отчётов срок прежний.
+    const retained=reviewer?.hasReview?.() || reviewer?.maintaining();
+    if (!reader || (!busy && Date.now() - updated > 60000 && !retained)) load(false);
     else { if (busy && !pulse) pulse=setInterval(feedback,1000); render(); }
   }
   root.addEventListener('keydown', e => {
