@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Content Pulse · Данные
-// @version      1.2.1
+// @version      1.2.2
 // @match        https://barinskim-cmyk.github.io/content-pulse/*
 // @run-at       document-idle
 // @grant        none
@@ -1840,6 +1840,9 @@ async function reviewLog(api) {
     return uid && uid!=='0' ? 'uid:'+uid : login ? 'login:'+login : '';
   };
   const account=identity(), catalog=api.catalog;
+  const team=!demo && catalog==='disk:/КАТАЛОГ' && /^uid:[1-9]\d{0,24}$/.test(account) &&
+    typeof window.cpGet==='function' && typeof window.CPDisk?.hasToken==='function';
+  let viewer=false,enabled=false,session=null,opening=null;
   const requests=new Set();
   let trashScope='',seedScope='';
   let closed=false,busy=false,transaction;
@@ -1934,23 +1937,58 @@ async function reviewLog(api) {
   }
 
   async function request(keyPair,op,fields={},target=scope) {
-    check(current() && scope && pinned(reviewEndpoint) && usable(keyPair));
+    check(current() && scope && pinned(reviewEndpoint));
     const reading=op==='head' || op==='read';
     check(target && (target===scope || (target===seedScope && reading) ||
       (target===trashScope && (reading || op==='add' || op==='commit'))));
+    if (viewer && !keyPair) {
+      check((target===scope && (reading || op==='list')) || (target===seedScope && reading));
+      const ticket=await viewTicket();
+      check(viewer && current());
+      try { return await post(op,{view:'get',ticket,scope:target,op,...fields}); }
+      catch(error) {
+        if (error.status===403 || error.status===401) session=null;
+        throw error;
+      }
+    }
+    check(usable(keyPair));
     const message=JSON.stringify({scope:target,time:Date.now(),op,...fields});
     const bytes=await subtle.sign({name:'ECDSA',hash:'SHA-256'},keyPair,new TextEncoder().encode(message));
     const signature=btoa(String.fromCharCode(...new Uint8Array(bytes)))
       .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-    check(current());
+    return post(op,{message,signature});
+  }
+  // Сеанс просмотра живёт только в памяти этой вкладки. Из браузера уходит
+  // авторизация лишь для проверки владельца разрешённой области на сервере.
+  async function viewTicket() {
+    check(team && current() && viewer && enabled && window.CPDisk.hasToken());
+    if (session && session.expires>Date.now()+15000) return session.ticket;
+    if (!opening) opening=(async()=>{
+      const next=await post('session',{view:'session',scope});
+      check(current() && viewer && typeof next.ticket==='string' && next.ticket.length>0 &&
+        next.ticket.length<=1024 && Number.isSafeInteger(next.expires) && next.expires>Date.now());
+      session=next;
+      return next.ticket;
+    })().finally(()=>{opening=null;});
+    return opening;
+  }
+  async function post(op,body) {
+    check(current() && scope && pinned(reviewEndpoint));
+    const headers={'Content-Type':'text/plain'};
+    if (op==='session') {
+      check(team && enabled && (viewer || canShare()) && body.scope===scope && body.view==='session' && window.CPDisk.hasToken());
+      const credential=window.cpGet('cp_token','');
+      check(typeof credential==='string' && credential.length>0 && credential.length<=4096 && !/\s/.test(credential));
+      headers['X-Disk-Token']=credential;
+    }
     const controller=new AbortController();
     requests.add(controller);
     const timer=setTimeout(()=>controller.abort(),12000);
     try {
       const result=await window.fetch(reviewEndpoint,{
-        method:'POST',headers:{'Content-Type':'text/plain'},credentials:'omit',
+        method:'POST',headers,credentials:'omit',
         redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',
-        signal:controller.signal,body:JSON.stringify({message,signature})
+        signal:controller.signal,body:JSON.stringify(body)
       });
       check(current() && !controller.signal.aborted);
       if (op==='set' && result.status===409) return null;
@@ -1972,7 +2010,7 @@ async function reviewLog(api) {
 
   // Блоки истории непрозрачны для клиента журнала. Проверяем байты строки
   // base64url как получены, без декодирования или повторной сериализации.
-  const linked=()=>current() && connected && !!signer;
+  const linked=()=>current() && connected && (!!signer || viewer && enabled);
   const validHash=h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h);
   const validData=s=>typeof s==='string' && s.length>0 && s.length<=700000 && /^[A-Za-z0-9_-]+$/.test(s);
   async function head(target) {
@@ -1996,12 +2034,12 @@ async function reviewLog(api) {
   // В этой цепочке хранятся только результаты проверок корзины пользователя.
   // Её публикация не влияет на версию истории рабочих папок каталога.
   async function trashHistory() {
-    if (!linked() || !catalog.startsWith('disk:/')) return null;
+    if (!linked() || viewer || !catalog.startsWith('disk:/')) return null;
     trashScope=await digest(JSON.stringify(['trash-history-v1',account,catalog]));
     return linked() ? historyAPI(trashScope,true) : null;
   }
   async function add(data,target) {
-    check(linked() && validData(data));
+    check(linked() && !viewer && validData(data));
     const hash=await digest(data);
     check(linked());
     const result=await request(signer,'add',{hash,data},target);
@@ -2009,7 +2047,7 @@ async function reviewLog(api) {
     return hash;
   }
   async function commit(previous,hash,target) {
-    check(linked() && (previous==='' || validHash(previous)) && validHash(hash));
+    check(linked() && !viewer && (previous==='' || validHash(previous)) && validHash(hash));
     const result=await request(signer,'commit',{previous,hash},target);
     check(linked() && result.head===hash);
     return hash;
@@ -2051,6 +2089,7 @@ async function reviewLog(api) {
         entries=await request(candidate,'list');
       } catch { return unavailable('Не удалось подключить журнал'); }
       signer=candidate;
+      viewer=false;session=null;
       connected=ready=true;
       remote=entries;
       if (storage) {
@@ -2067,8 +2106,17 @@ async function reviewLog(api) {
   }
   async function sync() {
     return run(async()=>{
+      if (team && !connected && scope && pinned(reviewEndpoint) && window.CPDisk.hasToken()) {
+        try {
+          const grant=await post('probe',{view:'probe',scope});
+          if (grant.enabled===true) enabled=viewer=connected=true;
+        } catch { problem='Не удалось проверить доступ к общему журналу'; }
+      }
       if (connected) {
-        if (!signer) return unavailable('Подключите журнал заново');
+        if (signer && team && !enabled) {
+          try { enabled=(await post('probe',{view:'probe',scope})).enabled===true; } catch {}
+        }
+        if (!signer && !viewer) return unavailable('Подключите журнал заново');
         ready=false;
         remote=await request(signer,'list');
         ready=true;
@@ -2084,7 +2132,7 @@ async function reviewLog(api) {
   }
   async function set(rawKey,choice) {
     const key=keyOf(rawKey);
-    if (!key || !validChoice(choice)) return false;
+    if (viewer || !key || !validChoice(choice)) return false;
     return run(async()=>{
       const version=(connected ? remote : local).get(key)?.version || 0;
       const conflict='Решение уже изменено. Проверьте новую версию';
@@ -2120,7 +2168,40 @@ async function reviewLog(api) {
       return true;
     });
   }
-  const canShare=()=>linked();
+  const canShare=()=>linked() && !viewer && !!signer;
+  const canEnableView=()=>team && canShare() && ready && !viewChecked;
+  let viewChecked=false;
+  async function enableView() {
+    if (!canEnableView()) return false;
+    return run(async()=>{
+      try {
+        if (!enabled) {
+          const result=await request(signer,'enableView');
+          check(result.ok===true && current());
+          enabled=true;
+        }
+        // Проверяем тот же вход, которым пользуется второй браузер.
+        // В эти запросы не подставляется подпись владельца.
+        const {ticket,expires}=await post('session',{view:'session',scope});
+        check(typeof ticket==='string' && ticket.length>0 && ticket.length<=1024 &&
+          Number.isSafeInteger(expires) && expires>Date.now());
+        const other=await post('list',{view:'get',ticket,scope,op:'list'});
+        for (const [k,v] of remote) check(other.get(k)?.version>=v.version);
+        const head=await post('head',{view:'get',ticket,scope,op:'head'});
+        check(head.head==='' || validHash(head.head));
+        if (head.head==='') {
+          const target=await digest(JSON.stringify(['login:cp-audit-20261224',catalog]));
+          const first=await post('head',{view:'get',ticket,scope:target,op:'head'});
+          check(first.head==='' || validHash(first.head));
+        }
+        viewChecked=true;
+        return true;
+      } catch {
+        problem='Не удалось проверить вход для просмотра';
+        return false;
+      }
+    });
+  }
   function localPending() {
     if (demo || !current() || (connected && (!ready || !canShare()))) return 0;
     let count=0;
@@ -2191,10 +2272,11 @@ async function reviewLog(api) {
   function status() {
     if (!current()) return 'Журнал закрыт';
     if (demo) return 'Демо · решения до закрытия';
-    const mode=connected ? 'Общий журнал' : 'Личные решения';
+    const mode=viewer?'Общий журнал · только просмотр':connected ? 'Общий журнал' : 'Личные решения';
     if (busy) return mode+' · обновление…';
     if (problem) return mode+' · '+problem;
     if (connected && !ready) return mode+' · ожидает обновления';
+    if (viewer) return mode;
     if (!storage) return mode+(connected ? ' · подключён до закрытия' : ' · до закрытия');
     return connected ? mode : mode+' · на этом устройстве';
   }
@@ -2202,11 +2284,12 @@ async function reviewLog(api) {
     closed=true;
     for (const controller of requests) controller.abort();
     try { transaction?.abort(); } catch {}
-    signer=null;
+    signer=null;session=null;viewer=false;
     remote.clear();
     local.clear();
   }
-  const log={connect,sync,set,get,any,localPending,sharePending,status,close,connected:linked,trashHistory,...historyAPI(scope,true)};
+  const log={connect,sync,set,get,any,localPending,sharePending,status,close,connected:linked,trashHistory,
+    canEnableView,enableView,get viewChecked(){return viewChecked;},get viewEnabled(){return enabled;},get readOnly(){return viewer;},...historyAPI(scope,true)};
   if (!demo && catalog==='disk:/КАТАЛОГ') log.seed=seed;
   return log;
 }
@@ -3055,6 +3138,7 @@ function trashView({host,log,api,esc,when,fmt,demo,active,linked}) {
 // или по таймеру, включённому на эту сессию. Частичный срез живёт отдельно.
 function makeHistoryView({host,api,log,esc}) {
   const demo=!!api.demoPreview, catalog=api.catalog, interval=6*60*60*1000, perPage=50;
+  const viewer=log?.readOnly===true;
   const kinds={missing:'Не найдены',moved:'Перемещения',changed:'Новые версии',replaced:'Замены',new:'Добавлено'};
   const labels={missing:'Не найдено',moved:'Перемещение',changed:'Новая версия',replaced:'Замена',new:'Добавлено'};
   const fmt=n=>n.toLocaleString('ru-RU');
@@ -3066,13 +3150,15 @@ function makeHistoryView({host,api,log,esc}) {
   let closed=false,busy=false,started=false,timer,due=0,editing=false,stopping=false;
   let snapshot,chain=[],index=0,partial=false,seedAvailable=!!log?.seed;
   let mode='changes',filter='',page=0,matches=[],demoData;
-  const active=()=>!closed && api.current() && catalog===api.catalog;
+  const active=()=>!closed && api.current() && catalog===api.catalog && viewer===(log?.readOnly===true);
   const linked=()=>active() && (demo || log?.connected());
+  const writable=()=>!viewer && linked();
   function check() {if (stopping || !linked()) throw Error('Сверка остановлена');}
   // Остановить передачу оставшихся блоков и публикацию, если вкладка закрылась
   // или пользователь сменился между чтением каталога и записью журнала.
   const guard=source=>Object.fromEntries(['read','add','commit'].map(k=>[k,async (...args)=>{
     check();
+    if (k!=='read' && !writable()) throw Error('Журнал доступен только для просмотра');
     const result=await source[k](...args);
     check();
     return result;
@@ -3083,10 +3169,11 @@ function makeHistoryView({host,api,log,esc}) {
       <button data-hv="scan">Сверить 00–05</button>
       <button data-hv="stop" hidden>Остановить</button>
       <button data-hv="refresh">Обновить журнал</button>
-      <label><input data-hv="auto" type="checkbox"> Каждые 6 часов в этой вкладке</label>
+      <label data-hv="timer"><input data-hv="auto" type="checkbox"> Каждые 6 часов в этой вкладке</label>
       <span data-hv="progress" role="status"></span>
     </div>
     <p class="hv-note">${demo?'Демо · вымышленные файлы. Сверки хранятся до закрытия.':
+      viewer?'Здесь можно смотреть сохранённые снимки и изменения между ними. «Обновить журнал» загрузит последние данные.':
       'Сверка читает списки папок и файлов. В журнале сохраняются пути и свойства файлов. Содержимое файлов не скачивается.'}</p>
     <div class="notice" role="alert" data-hv="error" hidden></div>
     <div data-hv="trash"></div>
@@ -3121,8 +3208,9 @@ function makeHistoryView({host,api,log,esc}) {
       «Не найдено» означает, что объект не удалось сопоставить в двух полных снимках. Он мог сменить имя или путь.
       Перемещение определяется по уникальному идентификатору, новая версия — по изменению контрольной суммы.</footer>
     </div>`;
-  const bin=typeof trashView==='function' && (demo || api.catalog.startsWith('disk:/'))?
-    trashView({host:$('trash'),log,api,esc,when,fmt,demo,active,linked}):null;
+  $('scan').hidden=$('timer').hidden=$('auto').hidden=$('trash').hidden=viewer;
+  const bin=!viewer && typeof trashView==='function' && (demo || api.catalog.startsWith('disk:/'))?
+    trashView({host:$('trash'),log,api,esc,when,fmt,demo,active,linked:writable}):null;
   function message(text='') {
     $('error').textContent=text;
     $('error').hidden=!text;
@@ -3130,10 +3218,11 @@ function makeHistoryView({host,api,log,esc}) {
   function controls() {
     const enabled=linked(), blocked=busy || !enabled;
     bin?.checkLink();
-    $('scan').disabled=$('refresh').disabled=blocked;
-    $('auto').disabled=!enabled;
-    $('stop').hidden=!editing;
-    $('stop').disabled=stopping;
+    $('refresh').disabled=blocked;
+    $('scan').disabled=viewer || blocked;
+    $('auto').disabled=viewer || !enabled;
+    $('stop').hidden=viewer || !editing;
+    $('stop').disabled=viewer || stopping;
     $('earlier').disabled=blocked || partial || !snapshot?.manifest?.previous;
     $('later').disabled=blocked || partial || !index;
     $('latest').disabled=blocked || !chain.length || (!partial && !index);
@@ -3217,7 +3306,8 @@ function makeHistoryView({host,api,log,esc}) {
     if (!m) {
       snapshot=null;matches=[];
       $('body').hidden=true;
-      $('progress').textContent='Снимков пока нет. Нажмите «Сверить 00–05».';
+      $('progress').textContent=viewer?'Снимков пока нет. Когда владелец сохранит первый снимок, нажмите «Обновить журнал».':
+        'Снимков пока нет. Нажмите «Сверить 00–05».';
       return;
     }
     if (historical && !m.partial) throw Error('Не удалось проверить срез');
@@ -3231,7 +3321,8 @@ function makeHistoryView({host,api,log,esc}) {
     $('body').hidden=false;
     $('date').textContent=(m.partial?'Частичный срез':index?'Снимок':'Последний снимок')+' · '+when(m.at)+' МСК';
     $('caption').textContent='Файлы · '+fmt(m.files)+'     Папки · '+fmt(m.count-m.files);
-    $('explain').textContent=m.partial?'В срезе только папки и имена непустых медиафайлов. Для отслеживания изменений нажмите «Сверить 00–05». Этот срез не участвует в сравнении.':
+    $('explain').textContent=m.partial?'В срезе только папки и имена непустых медиафайлов. Этот срез не участвует в сравнении.'+
+      (viewer?'':' Для отслеживания изменений нажмите «Сверить 00–05».'):
       compare?'Изменения с предыдущей полной сверки. Один файл может одновременно сменить путь и версию.':
       'Первый полный снимок. После следующей сверки здесь появятся изменения.';
     $('explain').className=m.partial?'notice':'';
@@ -3279,6 +3370,7 @@ function makeHistoryView({host,api,log,esc}) {
     display(next);
   }
   async function scan() {
+    if (!writable()) return;
     if (demo) {
       demoData ||= historyExample();
       const last=demoData[0];
@@ -3295,7 +3387,7 @@ function makeHistoryView({host,api,log,esc}) {
     editing=true;
     controls();
     let update=0;
-    const rows=await historyScan(api,()=>linked() && !stopping,(folders,files)=>{
+    const rows=await historyScan(api,()=>writable() && !stopping,(folders,files)=>{
       if (Date.now()<update) return;
       update=Date.now()+150;
       $('progress').textContent='Прочитано папок · '+fmt(folders)+'   Файлов · '+fmt(files);
@@ -3312,16 +3404,16 @@ function makeHistoryView({host,api,log,esc}) {
   }
   function schedule(restart=false) {
     clearTimeout(timer);
-    if (!linked() || !$('auto').checked) {due=0;return;}
+    if (!writable() || !$('auto').checked) {due=0;return;}
     // Просмотр предыдущих снимков не сдвигает следующую сверку.
     const now=Date.now();
     if (!due || restart) due=now+interval;
     timer=setTimeout(()=>{
-      if (!busy && linked() && $('auto').checked) return run(scan);
+      if (!busy && writable() && $('auto').checked) return run(scan);
     },Math.max(0,due-now));
   }
   async function run(task) {
-    if (closed) return;
+    if (closed || (task===scan && viewer)) return;
     if (!linked()) {reset();return;}
     if (busy) return;
     busy=started=true;
@@ -3352,7 +3444,7 @@ function makeHistoryView({host,api,log,esc}) {
   $('refresh').onclick=refresh;
   $('scan').onclick=()=>run(scan);
   $('auto').checked=false;
-  $('auto').onchange=()=>schedule(true);
+  $('auto').onchange=()=>{if (!writable()) $('auto').checked=false;schedule(true);};
   $('stop').onclick=()=>{stopping=true;controls();};
   $('earlier').onclick=()=>run(()=>navigate(index+1));
   $('later').onclick=()=>run(()=>navigate(index-1));
@@ -3383,7 +3475,7 @@ function makeHistoryView({host,api,log,esc}) {
     host.innerHTML='';
     host.hidden=true;
   }
-  return {show,hide,close,refresh,maintaining:()=>!closed && (busy || $('auto').checked)};
+  return {show,hide,close,refresh,maintaining:()=>!closed && (busy || (writable() && $('auto').checked))};
 }
 
 // Две демонстрационные сверки с пятью разными событиями. Не обращаются к журналу.
@@ -3453,6 +3545,17 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   const buttons=new WeakMap();
   const alive=()=>!closed && api.current();
   const visible=()=>alive() && mode==='review';
+  const readOnly=()=>log?.readOnly===true;
+  const canEnable=()=>!demo && !readOnly() && log?.connected() && log.canEnableView?.()===true;
+  let historyAccess='',opening=true;
+  function checkAccess(reset=false) {
+    const access=readOnly()?'viewer':log?.connected()?'owner':'local';
+    if (history && (reset || access!==historyAccess)) {
+      history.close();
+      history=null;
+    }
+    historyAccess=access;
+  }
   const $=s=>host.querySelector(s),t=s=>tools.querySelector(s);
   const title=c=>c.kind==='none'?'В 05 не найден':c.other || 'Без названия съёмки';
   const decided=c=>c.choice==='same' || c.choice==='different';
@@ -3466,6 +3569,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   };
   tools.innerHTML=`<span data-rv-status role="status">Открываю журнал…</span>
     <div><button data-rv-share hidden>Добавить личные решения в общий журнал</button>
+    <button data-rv-enable hidden>Открыть просмотр для аккаунта</button>
     <button data-rv-sync hidden>Обновить решения</button>
     <button data-rv-connect hidden>Подключить журнал</button>
     <input data-rv-file type="file" accept=".json,application/json" hidden></div>`;
@@ -3478,14 +3582,20 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     Сначала проверяем контрольные суммы файлов. Для разных файлов сравниваем превью по pHash и dHash.
     Совпадение кадров само по себе не подтверждает сдачу. Файлы на Диске остаются на месте.</footer>`;
   const status=()=>{
-    t('[data-rv-status]').textContent=hint || log?.status() || 'Открываю журнал…';
-    t('[data-rv-connect]').hidden=demo || !log || log.connected();
+    const viewer=readOnly(),connect=t('[data-rv-connect]'),enable=t('[data-rv-enable]');
+    t('[data-rv-status]').textContent=opening && !hint?'Открываю журнал…':viewer && hint ? log.status()+' · '+hint :
+      hint || log?.status() || 'Открываю журнал…';
+    connect.hidden=demo || opening || !log || (log.connected() && !viewer);
+    connect.textContent=viewer?'Доступ к записи':'Подключить журнал';
+    enable.hidden=opening || !canEnable() || log?.viewChecked===true;
+    enable.textContent=log?.viewEnabled?'Проверить просмотр для аккаунта':'Открыть просмотр для аккаунта';
+    enable.disabled=saving || enable.hidden;
     const share=t('[data-rv-share]');
-    const pending=log?.connected() ? log.localPending?.() : 0;
-    share.hidden=demo || !pending;
+    const pending=log?.connected() && !viewer ? log.localPending?.() : 0;
+    share.hidden=demo || opening || !pending;
     share.disabled=saving || share.hidden;
     if(pending) share.textContent='Добавить личные решения в общий журнал · '+pending;
-    t('[data-rv-sync]').hidden=demo || !log || mode!=='review';
+    t('[data-rv-sync]').hidden=demo || opening || !log || mode!=='review';
     t('[data-rv-sync]').disabled=t('[data-rv-connect]').disabled=saving;
   };
   function update() {
@@ -3515,13 +3625,15 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     try {
       const ok=await run();
       if (!alive()) return;
-      if (ok && connect && history) history.refresh();
+      checkAccess(!!(ok && connect));
     } catch { hint=connect?'Не удалось прочитать файл подключения':'Не удалось проверить состав. Обновите сводку.'; }
     finally {
       saving=false;
       if (alive()) {
+        checkAccess();
         update();
-        if (log.any() || visible()) start();
+        if (mode==='history' && !history) show(mode,allow);
+        if (visible() || (!readOnly() && log.any())) start();
       }
     }
   }
@@ -3536,8 +3648,19 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     },true);
   };
   t('[data-rv-sync]').onclick=()=>action(()=>log.sync());
+  t('[data-rv-enable]').onclick=()=>{
+    if (!alive() || saving || !canEnable()) return;
+    if (!log.viewEnabled && !window.confirm('Открыть просмотр для аккаунта? Все, кто входит под этим аккаунтом, увидят решения и историю КАТАЛОГА. У них не будет права записи в журнал и доступа к Корзине через «Данные».')) return;
+    return action(async()=>{
+      try {
+        const ok=await log.enableView();
+        hint=ok===true?'Просмотр включён для аккаунта · вход проверен':'Не удалось проверить просмотр. Повторите проверку.';
+        return ok;
+      } catch { hint='Не удалось включить просмотр для аккаунта';return false; }
+    });
+  };
   t('[data-rv-share]').onclick=()=>{
-    if (!alive() || saving || !log?.connected()) return;
+    if (!alive() || saving || !log?.connected() || log.readOnly) return;
     const count=log.localPending();
     if (!count || !window.confirm('Добавить личные решения в общий журнал ('+count+')? Их увидят все, у кого есть доступ к этому журналу. Уже принятые общие решения останутся прежними.')) return;
     action(async()=>{
@@ -3572,7 +3695,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     return c.work;
   }
   async function start() {
-    if (!ready || loading || !alive() || !log || cases) return;
+    if (!ready || opening || loading || !alive() || !log || cases) return;
     loading=true;
     progress='Проверяю папки 03 и 05…';paint();
     try {
@@ -3750,27 +3873,28 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
       return;
     }
     const label=c.stale?'Состав изменился':c.label || (c.kind==='none'?'В 05 не найден':'Проверяю…');
-    const usable=c.key && !cases.partial && !c.partial && !c.stale && !saving && display && !display.busy;
+    const usable=!readOnly() && c.key && !cases.partial && !c.partial && !c.stale && !saving && display && !display.busy;
     const visualReady=display && !display.busy && display.left.some(f=>f.url) && display.right.some(f=>f.url);
     const enabled=usable && (visualReady || c.exact);
     const choice=(value,text)=>`<button data-choice="${value}" aria-pressed="${c.choice===value}"
       ${(value==='reset'?usable && decided(c):enabled && value!==c.choice)?'':'disabled'}>${text}</button>`;
     const explain=pending && c.choice==='same'?'Проверяю другие совпадения до изменения сводки.':
       c.conflict?'Есть пересечение с другим подтверждением или этапом. Итоги не изменены.':
-      c.stale?'Изменился состав папок. Обновите сводку перед решением.':
+      c.stale?'Изменился состав папок. Обновите сводку.':
       cases.partial?'Часть папок не прочитана. Прежде чем делать выводы, обновите сводку.':
       !c.right.length?'В 05 нет выдачи с этим артикулом. Проверьте код и имя папки.':
       c.partial?'Часть файлов не удалось проверить. Решение недоступно.':
       c.data && !c.key?'Не хватает файлов или контрольных сумм. Решение недоступно.':
       c.choice==='same'?'Сдача отнесена к съёмке из 03 в этой сводке.':
       c.choice==='different'?'Съёмки останутся раздельными. Сводка без изменений.':
+      readOnly()?'По этой паре пока нет общего решения.':
       '«Одна съёмка» отнесёт выдачу из 05 к съёмке слева. Если это пересъём, оставьте съёмки раздельно.';
     const m=c.match;
     const detail=m && c.right.length && !c.stale?'Точных пар · '+m.exact+'   Похожих · '+m.similar+'   Кадров без пары · '+m.unmatched:'';
     const html=`<div class="rv-caption"><b>${esc(c.code)}</b>
       <span data-match class="${c.exact?'rv-ok':''}">${esc(label)}</span><small>${detail}</small></div>
       <div class="rv-compare">${column(c,0)}${column(c,1)}</div>
-      <div class="rv-answer"><div>${choice('same','Одна съёмка')}${choice('different','Другая съёмка')}${choice('reset','Отменить решение')}</div>
+      <div class="rv-answer">${readOnly()?'':'<div>'+choice('same','Одна съёмка')+choice('different','Другая съёмка')+choice('reset','Отменить решение')+'</div>'}
       <p class="${c.conflict || c.stale?'rv-warn':''}">${explain}</p></div>`;
     if (html===lastCard) return;
     lastCard=html;
@@ -3834,7 +3958,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     card();
   }
   async function save(c,value) {
-    if (!c.key || c.stale || !alive() || saving || cases.partial || !['same','different','reset'].includes(value)) return;
+    if (readOnly() || !c?.key || c.stale || !alive() || saving || cases.partial || !['same','different','reset'].includes(value)) return;
     const v=revision,key=c.key;
     const source=savingSource=reviewPhotos(api);
     await action(async()=>{
@@ -3842,7 +3966,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
         let check;
         try {check=await reviewEvidence(api,c,source);}
         catch (error) {if (v===revision) throw error;}
-        if (!visible() || v!==revision || c!==selected) {
+        if (readOnly() || !visible() || v!==revision || c!==selected) {
           hint='Выбор изменился до завершения проверки. Решение не записано.';
           return false;
         }
@@ -3883,12 +4007,13 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
     mode=next;allow=filter || (()=>true);
     tools.hidden=false;host.hidden=mode!=='review';historyHost.hidden=mode!=='history';
     status();
-    if (!log) {
+    if (!log || opening) {
       if (mode==='review') card();
       else historyHost.textContent='Открываю историю…';
       return;
     }
     if (mode==='history') {
+      checkAccess();
       history ||= makeHistoryView({host:historyHost,api,log,esc});
       history.show();
     } else {start();paint();}
@@ -3896,7 +4021,10 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   reviewLog(api).then(async journal=>{
     if (!alive()) {journal.close();return;}
     log=journal;
-    await action(()=>log.sync());
+    await action(async()=>{
+      try { return await log.sync(); }
+      finally { opening=false; }
+    });
     if (alive() && mode) show(mode,allow);
   }).catch(()=>{if(alive()){hint='Не удалось открыть журнал';status();}});
   function close() {
@@ -3910,7 +4038,7 @@ function createReview({host,historyHost,tools,reader,esc,changed}) {
   return {show,hide,close,rows:()=>alive()?overlay:null,
     note:()=>alive()?(log?.connected() && /Нет ответа|ожидает обновления/.test(log.status())?
       'Нет ответа общего журнала. Показаны данные без ручных подтверждений.':note):'',
-    catalogReady(){ ready=true;if (log?.any() || visible()) start(); },
+    catalogReady(){ ready=true;if (visible() || (!readOnly() && log?.any())) start(); },
     catalogFailed(){problem='Чтение каталога прервалось. Нажмите «Обновить».';paint();},
     maintaining:()=>history?.maintaining() || false};
 }
