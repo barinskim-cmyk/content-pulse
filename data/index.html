@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Данные · Content Pulse</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#efeee8;background:#141413;font:15px/1.5 -apple-system,system-ui,sans-serif}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0}
+main{position:fixed;inset:0;display:grid;place-items:center;background:#141413;z-index:2;padding:25px}
+[hidden]{display:none}section{width:min(490px,100%)}h1{font-size:25px;font-weight:600}small{color:#cd996e;letter-spacing:.14em}p{color:#c1bdb7}
+a,button{display:inline-block;font:inherit;color:#e8bc95;background:none;border:0;cursor:pointer;padding:7px 0;margin-right:12px;text-decoration:underline;text-underline-offset:3px}
+</style></head>
+<body>
+<main id="message"><section><small>CONTENT PULSE · ДАННЫЕ</small><h1 id="title">Открываю витрину…</h1><p id="info"></p>
+<a href="../" target="_blank" rel="noopener">Открыть обычную витрину</a>
+<button id="retry" hidden>Обновить</button></section></main>
+<iframe id="app" title="Content Pulse с вкладкой «Данные»" allow="clipboard-write; fullscreen"></iframe>
+<script>
+'use strict';
+const frame=document.getElementById('app'), message=document.getElementById('message');
+const retry=document.getElementById('retry');
+retry.onclick=()=>location.reload();
+function help(title,info){
+  document.getElementById('title').textContent=title;
+  document.getElementById('info').textContent=info;
+  retry.hidden=false; message.hidden=false;
+}
+const fail=()=>help('Не удалось открыть «Данные»','Обычная витрина доступна по ссылке ниже.');
+let cleanup=()=>{};
+frame.addEventListener('load',()=>{
+  cleanup();
+  let w;
+  try {
+    w=frame.contentWindow;
+    if (w.location.origin!==location.origin || !w.CPDisk) return fail();
+  } catch { return fail(); }
+  if (!w.CPDisk.hasToken()) {
+    help('Войдите в Content Pulse','Войдите через Яндекс в обычной витрине. Затем вернитесь сюда и нажмите «Обновить».');
+    return;
+  }
+  const doc=frame.contentDocument, t0=Date.now();
+  function install(){
+    if (w.CP?.shoots && w.CP?.catalogList && w.CP?.user || Date.now()-t0 > 15000) {
+      cleanup();
+      const script=doc.createElement('script');
+      script.src=new URL('./content-pulse-data.user.js?v=1.0.0',location.href).href;
+      script.dataset.open='true';
+      script.onerror=fail;
+      script.onload=()=>{
+        if (!doc.querySelector('cp-data-tab')) return fail();
+        message.hidden=true;
+        const login=new MutationObserver(()=>{
+          if (!w.CPDisk.hasToken()) help('Войдите в Content Pulse','Откройте обычную витрину, войдите через Яндекс и обновите эту страницу.');
+        });
+        login.observe(doc.getElementById('cpShelfBar'),{attributes:true,attributeFilter:['style']});
+        cleanup=()=>login.disconnect();
+      };
+      doc.head.appendChild(script);
+    }
+  }
+  const timer=setInterval(install,150);
+  cleanup=()=>clearInterval(timer);
+  install();
+});
+frame.src='../';
+</script></body></html>
